@@ -1,10 +1,11 @@
 import { PaymentInstallment } from "../types";
-import { isExcludedFromCommissionBase } from "./commissionCalculator";
+import { isExcludedFromCommissionBase, resolveInstallmentDeductionLimit } from "./commissionCalculator";
 
 export interface WaterfallParticipant {
   role: string;
   name: string;
   percentage: number; // Taxa de Comissão do Cargo sobre o VGV (p_j)
+  taxaPremio?: number; // Taxa Prêmio sobre o VGV (%)
   percentageOnInstallment?: number; // Percentual sobre a parcela / Coeficiente no fluxo (w_j)
   deduction?: number; // Compatibilidade com campo anterior
   cap: number; // Teto financeiro nominal individual (T_j = VGV * p_j / quantidade)
@@ -61,27 +62,30 @@ export function calcularRateioCascata(
   percentualComissaoTotal: number,
   fluxoPagamentos: PaymentInstallment[],
   formaPagamento?: string,
-  configParticipantes?: { role: string; name: string; percentage: number; deduction?: number; hideAndSum?: boolean; priorityRule?: 'ATO_FULL' | 'ANTECIPADO' | 'ORDINARIO'; tier?: 1 | 2 | 3 }[],
+  configParticipantes?: { role: string; name: string; percentage: number; taxaPremio?: number; taxa_premio?: number; deduction?: number; hideAndSum?: boolean; priorityRule?: 'ATO_FULL' | 'ANTECIPADO' | 'ORDINARIO'; tier?: 1 | 2 | 3 }[],
   regrasComissao?: any[]
 ): WaterfallResult {
   // 1. Inicializar e Expandir Participantes (Cargos e nomes individuais)
   const participantesBase = configParticipantes || [
-    { role: 'Corretor', name: '', percentage: 2.50, deduction: 0 },
-    { role: 'Gerente', name: '', percentage: 0.50, deduction: 0 },
-    { role: 'Diretor de Vendas', name: '', percentage: 0.20, deduction: 0 },
-    { role: 'Diretor Comercial 1', name: '', percentage: 0.40, deduction: 0 },
-    { role: 'Diretor Comercial 3', name: '', percentage: 0.40, deduction: 0 },
-    { role: 'Jurídico', name: '', percentage: 0.10, deduction: 0, priorityRule: 'ATO_FULL' as const },
-    { role: 'Imobiliária', name: '', percentage: 0.90, deduction: 0 },
+    { role: 'Corretor', name: '', percentage: 2.50, taxaPremio: 0, deduction: 0 },
+    { role: 'Gerente', name: '', percentage: 0.50, taxaPremio: 0, deduction: 0 },
+    { role: 'Diretor de Vendas', name: '', percentage: 0.20, taxaPremio: 0, deduction: 0 },
+    { role: 'Diretor Comercial 1', name: '', percentage: 0.40, taxaPremio: 0, deduction: 0 },
+    { role: 'Diretor Comercial 3', name: '', percentage: 0.40, taxaPremio: 0, deduction: 0 },
+    { role: 'Jurídico', name: '', percentage: 0.10, taxaPremio: 0, deduction: 0, priorityRule: 'ATO_FULL' as const },
+    { role: 'Imobiliária', name: '', percentage: 0.90, taxaPremio: 0, deduction: 0 },
   ];
 
-  const sumCargosPerc = Number(participantesBase.reduce((acc, p) => acc + (Number(p.percentage) || 0), 0).toFixed(4));
+  // A Taxa da Comissão Global corresponde à soma do Perc VGV com a Taxa Prêmio
+  const sumCargosPercVgv = Number(participantesBase.reduce((acc, p) => acc + (Number(p.percentage) || 0), 0).toFixed(16));
+  const sumCargosTaxaPremio = Number(participantesBase.reduce((acc, p) => acc + (Number((p as any).taxaPremio ?? (p as any).taxa_premio ?? 0) || 0), 0).toFixed(16));
+  const sumCargosPerc = Number((sumCargosPercVgv + sumCargosTaxaPremio).toFixed(16));
   const effectivePercentualComissao = percentualComissaoTotal > 0 ? percentualComissaoTotal : sumCargosPerc;
   const comissaoTotal = Number((vendaTotal * (effectivePercentualComissao / 100)).toFixed(2));
 
-  // Se houver diferença entre a alíquota configurada nos cargos e o percentual efetivo,
+  // Se houver diferença entre a soma (Perc VGV + Taxa Prêmio) dos cargos e o percentual efetivo,
   // ajustamos a escala para que a soma dos tetos contratuais corresponda exatamente ao resultado da comissão calculada
-  const scaleRatio = (sumCargosPerc > 0 && effectivePercentualComissao > 0 && Math.abs(sumCargosPerc - effectivePercentualComissao) > 0.0001)
+  const scaleRatio = (sumCargosPerc > 0 && effectivePercentualComissao > 0 && Math.abs(sumCargosPerc - effectivePercentualComissao) > 0.0000000000000001)
     ? (effectivePercentualComissao / sumCargosPerc)
     : 1;
 
@@ -91,9 +95,13 @@ export function calcularRateioCascata(
     const names = p.name ? p.name.split(',').map(n => n.trim()).filter(Boolean) : [];
     const qty = names.length > 0 ? names.length : 1;
     
-    const percentageIndividual = Number(((p.percentage * scaleRatio) / qty).toFixed(4));
-    const percentageOnInstallmentIndividual = Number(((p.deduction ?? 0) / qty).toFixed(4));
-    const capIndividual = Number((vendaTotal * (percentageIndividual / 100)).toFixed(2));
+    const basePercVgv = Number(p.percentage) || 0;
+    const taxaPremio = Number((p as any).taxaPremio ?? (p as any).taxa_premio ?? 0) || 0;
+    const percentageIndividual = Number(((basePercVgv * scaleRatio) / qty).toFixed(16));
+    const taxaPremioIndividual = qty > 0 ? Number(((taxaPremio * scaleRatio) / qty).toFixed(16)) : 0;
+    const totalPercIndividual = percentageIndividual + taxaPremioIndividual;
+    const percentageOnInstallmentIndividual = Number(((p.deduction ?? 0) / qty).toFixed(16));
+    const capIndividual = Number((vendaTotal * (totalPercIndividual / 100)).toFixed(2));
     const tier = p.tier || getParticipantTier(p.role);
     const priorityRule = p.priorityRule || (isAtoIntegralException(p.role, p.priorityRule) ? 'ATO_FULL' : 'ORDINARIO');
 
@@ -103,6 +111,7 @@ export function calcularRateioCascata(
           role: p.role,
           name: name,
           percentage: percentageIndividual,
+          taxaPremio: taxaPremioIndividual,
           percentageOnInstallment: percentageOnInstallmentIndividual,
           deduction: percentageOnInstallmentIndividual,
           cap: capIndividual,
@@ -117,7 +126,8 @@ export function calcularRateioCascata(
       participantes.push({
         role: p.role,
         name: '',
-        percentage: Number((p.percentage * scaleRatio).toFixed(4)),
+        percentage: percentageIndividual,
+        taxaPremio: taxaPremioIndividual,
         percentageOnInstallment: p.deduction ?? 0,
         deduction: p.deduction ?? 0,
         cap: capIndividual,
@@ -142,9 +152,10 @@ export function calcularRateioCascata(
   let saldoDevedorGlobal = comissaoTotal;
   const detalhesParcelas: WaterfallInstallmentResult[] = [];
 
-  // Caso Especial: NF/REPASSE (Mantém o comportamento de quitação única)
-  if (formaPagamento === 'NF/Repasse' || formaPagamento === 'NF/REPASSE') {
-    const protegidasBase = ["financiamento", "fgts", "subsídio", "bancário", "instituição"];
+  // Caso Especial: NF/REPASSE (Rateio em 1 parcela única)
+  const fpNorm = (formaPagamento || '').trim().toUpperCase();
+  if (fpNorm === 'NF/REPASSE' || fpNorm === 'NF_REPASSE' || fpNorm === 'NF / REPASSE') {
+    const protegidasBase = ["financiamento", "fgts", "subsídio", "bancário", "instituição", "repasse"];
     const parcelaFinan = fluxoPagamentos.find(p => 
       protegidasBase.some(ref => (p.tipo || "").toLowerCase().includes(ref))
     );
@@ -160,14 +171,27 @@ export function calcularRateioCascata(
       p.received = valorEfetivo;
       p.balance = Number((p.cap - valorEfetivo).toFixed(2));
       saldoDevedorGlobal = Number((saldoDevedorGlobal - valorEfetivo).toFixed(2));
-      distribuicao[label] = valorEfetivo;
+      distribuicao[label] = Number(((distribuicao[label] || 0) + valorEfetivo).toFixed(2));
     });
+
+    if (Math.abs(saldoDevedorGlobal) > 0 && Math.abs(saldoDevedorGlobal) <= 0.05 && participantes.length > 0) {
+      const pAjuste = participantes.find(p => isImobiliariaRole(p.role)) || participantes[participantes.length - 1];
+      const labelAjuste = pAjuste.name ? `${pAjuste.role} - ${pAjuste.name}` : pAjuste.role;
+      pAjuste.received = Number((pAjuste.received + saldoDevedorGlobal).toFixed(2));
+      pAjuste.balance = Number(Math.max(0, pAjuste.cap - pAjuste.received).toFixed(2));
+      distribuicao[labelAjuste] = Number(((distribuicao[labelAjuste] || 0) + saldoDevedorGlobal).toFixed(2));
+      saldoDevedorGlobal = 0;
+    }
+
+    const totalDistribuidoNF = participantes.length > 0
+      ? Number(Object.values(distribuicao).reduce((acc, v) => acc + v, 0).toFixed(2))
+      : comissaoTotal;
 
     detalhesParcelas.push({
       vencimento: vencimentoFinal,
       tipo: "NF/REPASSE (QUITAÇÃO ÚNICA)",
-      valorParcela: comissaoTotal,
-      valorRetido: comissaoTotal,
+      valorParcela: totalDistribuidoNF,
+      valorRetido: totalDistribuidoNF,
       distribuicao
     });
 
@@ -176,13 +200,12 @@ export function calcularRateioCascata(
       comissaoTotal,
       participantes,
       detalhesParcelas,
-      saldoRestanteComissao: saldoDevedorGlobal
+      saldoRestanteComissao: Number(Math.max(0, saldoDevedorGlobal).toFixed(2))
     };
     return obterRateioConsolidado(resultadoNF) || resultadoNF;
   }
 
   // Processar Parcelas em Ordem Cronológica (Dedução realística e amortização dinâmica)
-  const protegidasBase = ["financiamento", "fgts", "subsídio", "bancário", "instituição", "inadimplemento", "bonus repasse", "adimplimento"];
   let jaExecutouExcecaoAto = false;
 
   fluxoPagamentos.forEach((parcela) => {
@@ -213,24 +236,17 @@ export function calcularRateioCascata(
 
     const valorParcela = parcela.valorTotal || 0;
 
-    // Calcular o teto de dedução da parcela (T)
-    let tetoParcela = valorParcela; // Default: 100% de capacidade nominal
-    if (protegidasBase.some(ref => tipo.includes(ref)) || isExcludedFromCommissionBase(tipo)) {
-      tetoParcela = 0; // Protegida: 0%
-    } else if (regrasComissao) {
-      const regraMatch = regrasComissao.find(r => r.parcela && tipo.includes(r.parcela.toLowerCase()));
-      if (regraMatch) {
-        if (regraMatch.tipo_deducao === 'PERCENTUAL') {
-          tetoParcela = (valorParcela * regraMatch.valor_deducao) / 100;
-        } else {
-          tetoParcela = regraMatch.valor_deducao;
-        }
-      }
-    }
-    tetoParcela = Number(Math.max(0, tetoParcela).toFixed(2));
+    // Calcular o teto de dedução da parcela (T): prioriza Dedução/Tipo de Dedução da Proposta Comercial,
+    // depois regras do empreendimento e por fim regras padrão de proteção.
+    const { limiteDeducao: tetoParcela } = resolveInstallmentDeductionLimit(
+      parcela,
+      valorParcela,
+      regrasComissao
+    );
 
     // Capacidade de retenção do evento: Retencao_i = min(Parcela_i * D, SaldoDevedor_{i-1})
     let capacidadeRetencaoEvento = Number(Math.min(tetoParcela, saldoDevedorGlobal).toFixed(2));
+    const valorComissaoParcela = capacidadeRetencaoEvento; // Valor nominal da parcela da comissão
     const distribuicao: { [label: string]: number } = {};
 
     if (capacidadeRetencaoEvento <= 0) {
@@ -268,6 +284,7 @@ export function calcularRateioCascata(
     }
 
     // 3. Fase A: Dedução obedecendo o Percentual da Parcela (percentageOnInstallment / deduction)
+    // Incide estritamente sobre o valor da parcela da comissão (valorComissaoParcela)
     const participantesComPercentual = participantes.filter(p => {
       const pOnInstallment = p.percentageOnInstallment ?? (p.deduction ?? 0);
       return pOnInstallment > 0 && p.balance > 0.005;
@@ -280,7 +297,8 @@ export function calcularRateioCascata(
       participantesComPercentual.forEach(p => {
         const label = p.name ? `${p.role} - ${p.name}` : p.role;
         const pOnInstallment = p.percentageOnInstallment ?? (p.deduction ?? 0);
-        const desejado = Number(Math.min(valorParcela * (pOnInstallment / 100), p.balance).toFixed(2));
+        // O percentual parcela a parcela incide sobre o valor da parcela da comissão
+        const desejado = Number(Math.min(valorComissaoParcela * (pOnInstallment / 100), p.balance).toFixed(2));
         desejadoPorParticipante[label] = desejado;
         desejadoComPercentualTotal = Number((desejadoComPercentualTotal + desejado).toFixed(2));
       });
@@ -331,7 +349,7 @@ export function calcularRateioCascata(
       });
 
       while (saldoRestanteParcela > 0.005 && participantesOrdinarios.length > 0) {
-        const somaPesos = Number(participantesOrdinarios.reduce((acc, p) => acc + (p.percentage || 0), 0).toFixed(4));
+        const somaPesos = Number(participantesOrdinarios.reduce((acc, p) => acc + (p.percentage || 0) + (p.taxaPremio || 0), 0).toFixed(4));
         if (somaPesos <= 0.0001) {
           // Se todos os pesos forem 0, dividir igualmente
           const n = participantesOrdinarios.length;
@@ -357,7 +375,7 @@ export function calcularRateioCascata(
 
         for (const p of participantesOrdinarios) {
           if (saldoRestanteParcela <= 0.005) break;
-          const proporcao = (p.percentage || 0) / somaPesos;
+          const proporcao = ((p.percentage || 0) + (p.taxaPremio || 0)) / somaPesos;
           const repasseProporcional = Number((saldoRestanteParcela * proporcao).toFixed(2));
           const repasse = Number(Math.min(repasseProporcional, p.balance, saldoRestanteParcela).toFixed(2));
 
@@ -415,13 +433,13 @@ export function calcularRateioCascata(
         if (membrosDoTier.length === 0) continue;
 
         while (saldoDisponivelSobra > 0.005 && membrosDoTier.length > 0) {
-          const somaPesosTier = Number(membrosDoTier.reduce((acc, p) => acc + (p.percentage || 0), 0).toFixed(4));
+          const somaPesosTier = Number(membrosDoTier.reduce((acc, p) => acc + (p.percentage || 0) + (p.taxaPremio || 0), 0).toFixed(4));
           let absorvidoTier = 0;
           let algumAtingiuTetoTier = false;
 
           for (const p of membrosDoTier) {
             if (saldoDisponivelSobra <= 0.005) break;
-            const proporcao = somaPesosTier > 0 ? (p.percentage || 0) / somaPesosTier : 1 / membrosDoTier.length;
+            const proporcao = somaPesosTier > 0 ? ((p.percentage || 0) + (p.taxaPremio || 0)) / somaPesosTier : 1 / membrosDoTier.length;
             const repasseCalc = Number((saldoDisponivelSobra * proporcao).toFixed(2));
             const repasse = Number(Math.min(repasseCalc || 0.01, p.balance, saldoDisponivelSobra).toFixed(2));
 
@@ -525,6 +543,7 @@ export function obterRateioConsolidado(waterfall: WaterfallResult | null): Water
   let extraReceived = 0;
   let extraBalance = 0;
   let extraPercentage = 0;
+  let extraTaxaPremio = 0;
 
   waterfall.participantes.forEach((p, idx) => {
     if (imobiliariaIndex !== -1 && idx === imobiliariaIndex) {
@@ -535,7 +554,8 @@ export function obterRateioConsolidado(waterfall: WaterfallResult | null): Water
       extraCap = Number((extraCap + p.cap).toFixed(2));
       extraReceived = Number((extraReceived + p.received).toFixed(2));
       extraBalance = Number((extraBalance + p.balance).toFixed(2));
-      extraPercentage = Number((extraPercentage + p.percentage).toFixed(2));
+      extraPercentage = Number((extraPercentage + (p.percentage || 0)).toFixed(16));
+      extraTaxaPremio = Number((extraTaxaPremio + (p.taxaPremio || 0)).toFixed(16));
     } else {
       novosParticipantes.push({ ...p });
     }
@@ -547,7 +567,8 @@ export function obterRateioConsolidado(waterfall: WaterfallResult | null): Water
     cap: Number((originalImobiliaria.cap + extraCap).toFixed(2)),
     received: Number((originalImobiliaria.received + extraReceived).toFixed(2)),
     balance: Number((originalImobiliaria.balance + extraBalance).toFixed(2)),
-    percentage: Number((originalImobiliaria.percentage + extraPercentage).toFixed(2)),
+    percentage: Number(((originalImobiliaria.percentage || 0) + extraPercentage).toFixed(16)),
+    taxaPremio: Number(((originalImobiliaria.taxaPremio || 0) + extraTaxaPremio).toFixed(16)),
     hideAndSum: false
   };
 
@@ -574,7 +595,9 @@ export function obterRateioConsolidado(waterfall: WaterfallResult | null): Water
       const valNum = Number(value) || 0;
       const part = waterfall.participantes.find(p => {
         const pLabel = p.name ? `${p.role} - ${p.name}` : p.role;
-        return pLabel === label;
+        return pLabel.toLowerCase().trim() === label.toLowerCase().trim();
+      }) || waterfall.participantes.find(p => {
+        return !p.name && p.role.toLowerCase().trim() === label.toLowerCase().trim();
       });
 
       if (part) {
@@ -620,6 +643,7 @@ export interface DiagnosticoEspecialista {
       name: string;
       label: string;
       aliquotaVGV: number; // p_j (%)
+      taxaPremio?: number; // Taxa Prêmio (%)
       tetoNominal: number; // T_j (R$)
       regraFluxo: number; // w_j (%)
       excecao: string;
@@ -676,7 +700,7 @@ export function gerarDiagnosticoEspecialista(
 
   // Seção I: Memória de Cálculo e Parâmetros de Entrada
   const somaAliquotas = Number(
-    waterfall.participantes.reduce((acc, p) => acc + p.percentage, 0).toFixed(4)
+    waterfall.participantes.reduce((acc, p) => acc + (p.percentage || 0) + (p.taxaPremio || 0), 0).toFixed(4)
   );
   const taxaGlobal = Number(((passivoTotalComissao / (vgv || 1)) * 100).toFixed(4));
   const consistenciaAliquotas = Math.abs(somaAliquotas - taxaGlobal) < 0.05;
@@ -689,13 +713,14 @@ export function gerarDiagnosticoEspecialista(
     const pOnInst = p.percentageOnInstallment ?? (p.deduction ?? 0);
     const excecao = ehExcecao 
       ? '100% no Ato (Isolamento de Exceção)' 
-      : (pOnInst > 0 ? `Dedução de ${pOnInst.toFixed(2)}% da Parcela` : 'Rateio Proporcional ao VGV (Ordinário)');
+      : (pOnInst > 0 ? `Dedução de ${pOnInst.toFixed(2)}% da Parcela de Comissão` : 'Rateio Proporcional ao VGV (Ordinário)');
 
     return {
       role: p.role,
       name: p.name,
       label,
       aliquotaVGV: p.percentage,
+      taxaPremio: p.taxaPremio,
       tetoNominal: p.cap,
       regraFluxo: pOnInst,
       excecao,
@@ -791,7 +816,7 @@ export function gerarDiagnosticoEspecialista(
   });
 
   const rotasSobras: string[] = [
-    'Dedução Ordinária por Parcela: aplicada preferencialmente aos cargos com Percentual da Parcela preenchido, limitada aos respectivos tetos contratuais (T_j).',
+    'Dedução Ordinária por Parcela: aplicada aos cargos com Percentual da Parcela preenchido (incidente sobre o valor da parcela da comissão), limitada aos respectivos tetos contratuais (T_j).',
     'Distribuição Proporcional ao VGV: o saldo residual de retenção da parcela é distribuído proporcionalmente às alíquotas contratuais dos cargos ativos (w_{j, fluxo} = p_j / sum(p_k)).',
     'Hierarquia de Absorção em Cascata: ao atingir o teto de quitação (Saldo = 0), as sobras são canalizadas por hierarquia de absorção: Apoio/Diretorias (Tier 1) -> Liderança Operacional (Tier 2) -> Rateio Residual Corretor/Gerente (Tier 3).',
     'Auditoria de centavos e fechamento estrito: soma dos repasses concilia com precisão milimétrica o passivo total de comissões contratadas.'

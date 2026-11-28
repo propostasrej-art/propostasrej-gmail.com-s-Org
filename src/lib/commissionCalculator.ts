@@ -21,8 +21,9 @@ export interface CommissionResult {
 
 /**
  * Verifica se uma parcela deve ser excluída da base de cálculo das comissões.
- * Conforme regra de negócio: parcelas dos tipos "Bonus Repasse", "Bônus Adimplimento"
- * e "Inadimplemento" não integram a base de cálculo de comissões.
+ * Conforme regra de negócio estrita: parcelas do tipo "Bônus Repasse", "Bonus Repasse",
+ * qualquer tipo de "Bônus", "Bonificação", "Bônus Adimplimento" e "Inadimplemento"
+ * NÃO integram a base de cálculo de honorários/comissões imobiliárias.
  */
 export function isExcludedFromCommissionBase(tipo?: string): boolean {
   if (!tipo || typeof tipo !== 'string') return false;
@@ -32,14 +33,172 @@ export function isExcludedFromCommissionBase(tipo?: string): boolean {
     .replace(/[\u0300-\u036f]/g, '')
     .trim();
 
-  // Bônus Repasse ("bonus repasse", "repasse de bonus", etc.)
-  if (norm.includes('bonus') && norm.includes('repasse')) return true;
-  if (norm.includes('bonus repasse') || norm.includes('repasse bonus')) return true;
+  // 1. Qualquer parcela contendo "bonus" ou "bonific" (ex: "Bônus Repasse", "Bonus Repasse", "Parcela Bônus Repasse",
+  // "Bônus", "Bonus", "Repasse de Bônus", "Bônus de Repasse", "Bônus Construtora", "Bônus Entrada", etc.)
+  if (norm.includes('bonus') || norm.includes('bonific')) return true;
 
-  // Bônus Adimplimento / Adimplimento / Inadimplemento ("bonus adimplimento", "adimplimento", "inadimplemento", etc.)
+  // 2. Variações expressas com "repasse" associadas a benefício, desconto, abatimento ou subsídio
+  if (norm.includes('repasse') && (norm.includes('desconto') || norm.includes('abatimento') || norm.includes('subsidio'))) return true;
+
+  // 3. Bônus Adimplimento / Adimplência / Inadimplemento
   if (norm.includes('adimpl') || norm.includes('inadimpl')) return true;
 
   return false;
+}
+
+/**
+ * Verifica se uma parcela é expressamente do tipo "Incorporador Mensal" / "Mensal Incorporador",
+ * da qual NÃO deve ser deduzida comissão de corretagem.
+ * A parcela "Mensal" comum TEM dedução de comissão normalmente.
+ */
+export function isParcelaIncorporadorMensal(tipo?: string): boolean {
+  if (!tipo || typeof tipo !== 'string') return false;
+  const norm = tipo
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+
+  // Apenas parcelas expressamente vinculadas a "incorporador" / "incorporadora" E "mensal"
+  // (ex: "incorporador mensal", "mensal incorporador", "parcela incorporador mensal", "mensais incorporador")
+  const hasIncorporador = norm.includes('incorporad') || norm.includes('construtor');
+  const hasMensal = norm.includes('mensal') || norm.includes('mensai') || norm.includes('mes');
+
+  return hasIncorporador && hasMensal;
+}
+
+/**
+ * Compara o tipo de uma parcela da proposta com o nome da parcela configurada na regra de comissão do empreendimento,
+ * com suporte a normalização de acentos (NFD), maiúsculas/minúsculas e grupos de sinônimos
+ * (Ato/Sinal/Entrada, Mensal/Mensais, Intermediária/Reforço/Anual/Semestral, Financiamento/Chaves/Saldo Final).
+ */
+export function matchRegraComissao(tipoParcela?: string, regraParcela?: string): boolean {
+  if (!tipoParcela || !regraParcela) return false;
+
+  const normalizeStr = (str: string) =>
+    str
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim();
+
+  const normTipo = normalizeStr(tipoParcela);
+  const normRegra = normalizeStr(regraParcela);
+
+  if (!normTipo || !normRegra) return false;
+
+  // Matching exato ou inclusão de substring direta após remoção de acentos
+  if (normTipo.includes(normRegra) || normRegra.includes(normTipo)) {
+    return true;
+  }
+
+  // Grupos de Sinônimos Comuns no Mercado Imobiliário
+  const isAtoGroup = (s: string) => s.includes('ato') || s.includes('sinal') || s.includes('entrada') || s.includes('inicial');
+  const isMensalGroup = (s: string) => s.includes('mensal') || s.includes('mensai');
+  const isIntermediariaGroup = (s: string) =>
+    s.includes('intermediar') ||
+    s.includes('reforco') ||
+    s.includes('balao') ||
+    s.includes('anual') ||
+    s.includes('semestral') ||
+    s.includes('trimestral');
+  const isFinanciamentoGroup = (s: string) => s.includes('financ') || s.includes('chave') || s.includes('saldo');
+
+  if (isAtoGroup(normTipo) && isAtoGroup(normRegra)) return true;
+  if (isMensalGroup(normTipo) && isMensalGroup(normRegra)) return true;
+  if (isIntermediariaGroup(normTipo) && isIntermediariaGroup(normRegra)) return true;
+  if (isFinanciamentoGroup(normTipo) && isFinanciamentoGroup(normRegra)) return true;
+
+  return false;
+}
+
+const PROTEGIDAS_BASE_KEYWORDS = [
+  "financiamento",
+  "fgts",
+  "subsídio",
+  "bancário",
+  "instituição",
+  "inadimplemento",
+  "bonus",
+  "bonific",
+  "bonus repasse",
+  "adimplimento",
+  "incorporador mensal",
+  "mensal incorporador"
+];
+
+/**
+ * Resolve o limite de dedução de comissão para uma parcela individual, respeitando:
+ * 1) Exclusão absoluta da base (ex: Bônus Repasse) -> 0
+ * 2) Dedução explícita definida na linha da Proposta Comercial (deducao + tipoDeducao VALOR/PERCENTUAL)
+ * 3) Regra personalizada configurada no empreendimento (regras_comissao)
+ * 4) Parcelas protegidas padrão (Financiamento, FGTS, Incorporador Mensal, etc.) -> 0
+ * 5) Fallback padrão: 100% elegível
+ */
+export function resolveInstallmentDeductionLimit(
+  parcela: Pick<PaymentInstallment, 'tipo' | 'deducao' | 'tipoDeducao'>,
+  valorOriginal: number,
+  regras?: RegraComissao[]
+): { hasOverride: boolean; limiteDeducao: number; tipoFluxo: 'PROTEGIDA' | 'ELEGÍVEL' } {
+  const nomeClean = (parcela.tipo || "").toLowerCase();
+
+  if (isExcludedFromCommissionBase(parcela.tipo)) {
+    return { hasOverride: false, limiteDeducao: 0, tipoFluxo: 'PROTEGIDA' };
+  }
+
+  const hasExplicitType = parcela.tipoDeducao === 'VALOR' || parcela.tipoDeducao === 'PERCENTUAL';
+  const rawDeducao = parcela.deducao;
+  const hasNumericDeducao =
+    rawDeducao !== undefined &&
+    rawDeducao !== null &&
+    String(rawDeducao).trim() !== '' &&
+    !Number.isNaN(Number(rawDeducao));
+
+  const hasExplicitDeducao =
+    (hasExplicitType && hasNumericDeducao) ||
+    (!parcela.tipoDeducao && hasNumericDeducao && Number(rawDeducao) > 0);
+
+  if (hasExplicitDeducao) {
+    const valNum = Math.max(0, Number(rawDeducao) || 0);
+    const limiteBruto =
+      parcela.tipoDeducao === 'PERCENTUAL'
+        ? Number(((valorOriginal * valNum) / 100).toFixed(2))
+        : Number(valNum.toFixed(2));
+    const limiteCapped = Number(Math.min(valorOriginal, Math.max(0, limiteBruto)).toFixed(2));
+    return {
+      hasOverride: true,
+      limiteDeducao: limiteCapped,
+      tipoFluxo: limiteCapped > 0 ? 'ELEGÍVEL' : 'PROTEGIDA'
+    };
+  }
+
+  const regraMatch = regras?.find(r => r.parcela && matchRegraComissao(parcela.tipo || nomeClean, r.parcela));
+  if (regraMatch) {
+    const valRegra = Math.max(0, Number(regraMatch.valor_deducao) || 0);
+    const limiteBruto =
+      regraMatch.tipo_deducao === 'PERCENTUAL'
+        ? Number(((valorOriginal * valRegra) / 100).toFixed(2))
+        : Number(valRegra.toFixed(2));
+    const limiteCapped = Number(Math.min(valorOriginal, Math.max(0, limiteBruto)).toFixed(2));
+    return {
+      hasOverride: false,
+      limiteDeducao: limiteCapped,
+      tipoFluxo: limiteCapped > 0 ? 'ELEGÍVEL' : 'PROTEGIDA'
+    };
+  }
+
+  if (
+    PROTEGIDAS_BASE_KEYWORDS.some(ref => nomeClean.includes(ref)) ||
+    isParcelaIncorporadorMensal(nomeClean)
+  ) {
+    return { hasOverride: false, limiteDeducao: 0, tipoFluxo: 'PROTEGIDA' };
+  }
+
+  return {
+    hasOverride: false,
+    limiteDeducao: Number(Math.max(0, valorOriginal).toFixed(2)),
+    tipoFluxo: 'ELEGÍVEL'
+  };
 }
 
 export function processarProposta(
@@ -51,7 +210,6 @@ export function processarProposta(
   valorTotalProposta?: number
 ): CommissionResult {
   const percentual = percentualComissao / 100;
-  const protegidasBase = ["financiamento", "fgts", "subsídio", "bancário", "instituição", "inadimplemento", "bonus repasse", "adimplimento"];
   
   // 1. Cálculo da Comissão Total - Parcelas do tipo Bonus Repasse e Bônus Adimplimento/Inadimplemento não integram a base de cálculo
   const sumExcluded = parcelas
@@ -73,7 +231,8 @@ export function processarProposta(
   // Se o pagamento for por NOTA (NF/REPASSE), não deduzimos as parcelas.
   // O valor líquido das parcelas será igual ao bruto.
   // Somente deduzimos se for "PAGADORIA" ou "PAGADORIA INCORPORADOR".
-  const deveDeduzir = !formaPagamento || formaPagamento === 'PAGADORIA' || formaPagamento === 'PAGADORIA INCORPORADOR';
+  const isNfRepasse = isNfRepasseFormaPagamento(formaPagamento);
+  const deveDeduzir = !isNfRepasse;
   
   let saldoComissao = deveDeduzir ? comissaoTotal : 0;
 
@@ -194,43 +353,15 @@ export function processarProposta(
 
   // 5. Simulação de Fluxo
   const fluxo = parcelasOrdenadas.map(p => {
-    const nomeClean = (p.tipo || "").toLowerCase();
     const valorOriginal = Number((p.valorTotal || 0).toFixed(2));
-    let tipoFluxo: 'PROTEGIDA' | 'ELEGÍVEL' = 'ELEGÍVEL';
+    const { limiteDeducao, tipoFluxo } = resolveInstallmentDeductionLimit(p, valorOriginal, regras);
     let valorLiquido = valorOriginal;
 
-    // Check for custom rules
-    const regraMatch = regras?.find(r => 
-      r.parcela && nomeClean.includes(r.parcela.toLowerCase())
-    );
-
-    if (regraMatch) {
-      tipoFluxo = "ELEGÍVEL";
-      let limiteDeducao = 0;
-      if (regraMatch.tipo_deducao === 'PERCENTUAL') {
-        limiteDeducao = Number(((valorOriginal * regraMatch.valor_deducao) / 100).toFixed(2));
-      } else {
-        limiteDeducao = Number((regraMatch.valor_deducao || 0).toFixed(2));
-      }
-
-      if (saldoComissao > 0) {
-        const deducaoEfetiva = Number(Math.min(valorOriginal, limiteDeducao, saldoComissao).toFixed(2));
-        valorLiquido = Number((valorOriginal - deducaoEfetiva).toFixed(2));
-        saldoComissao = Number((saldoComissao - deducaoEfetiva).toFixed(2));
-        if (saldoComissao < 0.005) saldoComissao = 0;
-      }
-    } else if (protegidasBase.some(ref => nomeClean.includes(ref)) || isExcludedFromCommissionBase(nomeClean)) {
-      tipoFluxo = "PROTEGIDA";
-      valorLiquido = valorOriginal;
-    } else {
-      // Logic for fallback: if no rule and not protected, it's 100% eligible
-      tipoFluxo = "ELEGÍVEL";
-      if (saldoComissao > 0) {
-        const deducao = Number(Math.min(valorOriginal, saldoComissao).toFixed(2));
-        valorLiquido = Number((valorOriginal - deducao).toFixed(2));
-        saldoComissao = Number((saldoComissao - deducao).toFixed(2));
-        if (saldoComissao < 0.005) saldoComissao = 0;
-      }
+    if (tipoFluxo === 'ELEGÍVEL' && saldoComissao > 0 && limiteDeducao > 0) {
+      const deducaoEfetiva = Number(Math.min(valorOriginal, limiteDeducao, saldoComissao).toFixed(2));
+      valorLiquido = Number((valorOriginal - deducaoEfetiva).toFixed(2));
+      saldoComissao = Number((saldoComissao - deducaoEfetiva).toFixed(2));
+      if (saldoComissao < 0.005) saldoComissao = 0;
     }
 
     return {
@@ -258,7 +389,24 @@ export function processarProposta(
   });
 
   const condicaoPreco = extrairCondicaoPagamentoDoFluxo(fluxo, 'preco');
-  const condicaoComissao = extrairCondicaoPagamentoDoFluxo(fluxo, 'comissao');
+  let condicaoComissao = extrairCondicaoPagamentoDoFluxo(fluxo, 'comissao');
+
+  if (isNfRepasse && comissaoTotal > 0) {
+    const parcelaFinan = fluxo.find(p =>
+      ["financiamento", "fgts", "subsídio", "bancário", "instituição", "repasse"].some(ref =>
+        (p.tipo || "").toLowerCase().includes(ref)
+      )
+    );
+    const vencimentoNF = parcelaFinan?.vencimento || (fluxo.length > 0 ? fluxo[fluxo.length - 1].vencimento : 'A DEFINIR');
+    condicaoComissao = [{
+      quantidade: 1,
+      tipo: 'NF/REPASSE (QUITAÇÃO ÚNICA)',
+      valorUnitario: comissaoTotal,
+      vencimento: vencimentoNF,
+      vencimentoFinal: vencimentoNF,
+      valorTotal: comissaoTotal
+    }];
+  }
 
   return {
     comissaoTotal,
@@ -269,6 +417,92 @@ export function processarProposta(
     condicaoPreco,
     condicaoComissao
   };
+}
+
+export function isNfRepasseFormaPagamento(
+  formaPagamento?: string,
+  detalhesParcelas?: Array<{ tipo?: string }>
+): boolean {
+  const fpUpper = (formaPagamento || '').trim().toUpperCase();
+  if (fpUpper === 'NF/REPASSE' || fpUpper === 'NF_REPASSE' || fpUpper === 'NF / REPASSE') {
+    return true;
+  }
+  if (
+    !formaPagamento &&
+    detalhesParcelas &&
+    detalhesParcelas.length === 1 &&
+    (detalhesParcelas[0]?.tipo || '').toUpperCase().includes('NF/REPASSE')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Aplica a dedução de comissão do rateio salvo ao fluxo de parcelas da proposta.
+ * O preço da parcela (valorLiquido) passa a ser estritamente:
+ * Valor da Parcela da Proposta (Bruto) - Valor da Comissão Determinada no Rateio Salvo (valorRetido).
+ * No modo NF/REPASSE, não há dedução nas parcelas do comprador (valorLiquido = valorTotal).
+ */
+export function aplicarDeducaoRateioAoFluxo(
+  fluxo: Array<PaymentInstallment & { tipo_fluxo: 'PROTEGIDA' | 'ELEGÍVEL', valorLiquido: number }>,
+  detalhesParcelas: Array<{ tipo?: string; valorParcela?: number; valorRetido: number; vencimento?: string }>,
+  formaPagamento?: string
+): Array<PaymentInstallment & { tipo_fluxo: 'PROTEGIDA' | 'ELEGÍVEL', valorLiquido: number }> {
+  if (!fluxo || !detalhesParcelas || detalhesParcelas.length === 0) return fluxo;
+
+  if (isNfRepasseFormaPagamento(formaPagamento, detalhesParcelas)) {
+    return fluxo.map(f => ({
+      ...f,
+      valorLiquido: Number((f.valorTotal || 0).toFixed(2))
+    }));
+  }
+
+  return fluxo.map((f, idx) => {
+    const det = detalhesParcelas[idx];
+    const valorBruto = (det && typeof det.valorParcela === 'number' && det.valorParcela > 0) ? det.valorParcela : f.valorTotal;
+    const valorRetido = det ? (Number(det.valorRetido) || 0) : Math.max(0, valorBruto - f.valorLiquido);
+    const valorLiquido = Number(Math.max(0, valorBruto - valorRetido).toFixed(2));
+    return {
+      ...f,
+      vencimento: det?.vencimento || f.vencimento,
+      valorTotal: valorBruto,
+      valorLiquido
+    };
+  });
+}
+
+/**
+ * Extrai a condição de pagamento das comissões levando em conta NF/REPASSE (1 parcela no rateio)
+ * ou fluxo detalhado de dedução (PAGADORIA).
+ */
+export function extrairCondicaoComissaoAplicada(
+  fluxo: Array<{
+    tipo: string;
+    vencimento: string;
+    valorTotal: number;
+    valorLiquido: number;
+  }>,
+  detalhesParcelas?: Array<{ tipo?: string; valorParcela?: number; valorRetido: number; vencimento?: string }>,
+  formaPagamento?: string
+): CondicaoPagamentoItem[] {
+  if (isNfRepasseFormaPagamento(formaPagamento, detalhesParcelas) && detalhesParcelas && detalhesParcelas.length > 0) {
+    return detalhesParcelas
+      .filter(d => (Number(d.valorRetido) || 0) > 0.005)
+      .slice(0, 1)
+      .map(d => {
+        const valor = Number((d.valorRetido || 0).toFixed(2));
+        return {
+          quantidade: 1,
+          tipo: d.tipo || 'NF/REPASSE (QUITAÇÃO ÚNICA)',
+          valorUnitario: valor,
+          vencimento: d.vencimento || '',
+          vencimentoFinal: d.vencimento || '',
+          valorTotal: valor
+        };
+      });
+  }
+  return extrairCondicaoPagamentoDoFluxo(fluxo, 'comissao');
 }
 
 /**
@@ -334,3 +568,38 @@ export function extrairCondicaoPagamentoDoFluxo(
 
   return grupos;
 }
+
+/**
+ * Deriva a Condição de Pagamento do Preço do Imóvel (valorTotal - valorRetido) e a Condição de Pagamento
+ * das Comissões (valorRetido) diretamente da tabela de rateio salva (detalhesParcelas).
+ */
+export function extrairCondicoesPagamentoDoRateio(
+  detalhesParcelas: Array<{
+    tipo?: string;
+    vencimento?: string;
+    valorParcela?: number;
+    valorRetido?: number;
+  }>
+): { condicaoPreco: CondicaoPagamentoItem[]; condicaoComissao: CondicaoPagamentoItem[] } {
+  if (!detalhesParcelas || detalhesParcelas.length === 0) {
+    return { condicaoPreco: [], condicaoComissao: [] };
+  }
+
+  const fluxoFake = detalhesParcelas.map(d => {
+    const valorTotal = Number((d.valorParcela || 0).toFixed(2));
+    const valorRetido = Number((d.valorRetido || 0).toFixed(2));
+    const valorLiquido = Math.max(0, Number((valorTotal - valorRetido).toFixed(2)));
+    return {
+      tipo: d.tipo || 'Parcela',
+      vencimento: d.vencimento || '',
+      valorTotal,
+      valorLiquido
+    };
+  });
+
+  return {
+    condicaoPreco: extrairCondicaoPagamentoDoFluxo(fluxoFake, 'preco'),
+    condicaoComissao: extrairCondicaoPagamentoDoFluxo(fluxoFake, 'comissao')
+  };
+}
+

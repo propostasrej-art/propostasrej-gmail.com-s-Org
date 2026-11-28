@@ -67,6 +67,8 @@ export interface PaymentInstallment {
   valorUnitario: number;
   vencimento: string;
   valorTotal: number;
+  deducao?: number;
+  tipoDeducao?: 'VALOR' | 'PERCENTUAL' | '';
 }
 
 export interface ExtractionResult {
@@ -89,6 +91,7 @@ export interface ExtractionResult {
   cvc_status?: CVCStatus;
   corretagem_status?: CorretagemStatus;
   forma_pagamento_comissao?: FormaPagamentoComissao;
+  tipo_minuta_corretagem?: TipoMinutaCorretagem;
   informacoes_adicionais?: string;
   documents?: {
     type: string;
@@ -96,15 +99,18 @@ export interface ExtractionResult {
     description?: string;
   }[];
   commissionedParties?: any[];
+  commissioned_parties?: any[];
+  percentualComissao?: number;
   manual_waterfall?: any;
 }
 
-export type ExtractionStatus = 'na fila' | 'devolvida com pendencia' | 'contrato enviado';
+export type ExtractionStatus = 'na fila' | 'devolvida com pendencia' | 'contrato enviado' | 'escriturada' | 'cancelada';
 
-export type PropostaStatus = 'AGUARDANDO APROVAÇÃO' | 'APROVADA' | 'DEVOLVIDA' | 'CANCELADA';
+export type PropostaStatus = 'AGUARDANDO APROVAÇÃO' | 'APROVADA' | 'DEVOLVIDA' | 'CANCELADA' | 'ESCRITURADA';
 export type CVCStatus = 'PENDENTE' | 'NA FILA' | 'ENVIADO' | 'ASSINADO' | 'CANCELADO';
 export type CorretagemStatus = 'PENDENTE' | 'NA FILA' | 'ENVIADO' | 'ASSINADO' | 'CANCELADO' | 'DEVOLVIDO';
 export type FormaPagamentoComissao = 'PAGADORIA' | 'NF/REPASSE' | 'PAGADORIA INCORPORADOR';
+export type TipoMinutaCorretagem = 'PADRAO' | 'NF_REPASSE';
 
 export interface SavedExtraction {
   id: string;
@@ -119,6 +125,7 @@ export interface SavedExtraction {
   cvc_status?: CVCStatus;
   corretagem_status?: CorretagemStatus;
   forma_pagamento_comissao?: FormaPagamentoComissao;
+  tipo_minuta_corretagem?: TipoMinutaCorretagem;
   informacoes_adicionais?: string;
   documents?: {
     type: string;
@@ -128,12 +135,21 @@ export interface SavedExtraction {
   created_at: string;
   updated_at?: string;
   valorTotalProposta?: number;
+  valorTotalComissao?: number;
   valorEntrada?: number;
   spreadsheet_id?: string;
   drive_link?: string;
   uid: string;
   commissioned_parties?: any[];
+  commissionedParties?: any[];
+  percentualComissao?: number;
   manual_waterfall?: any;
+  parcelamentos_pagos?: Record<string, ParcelamentoPaymentStatus>;
+}
+
+export interface ParcelamentoPaymentStatus {
+  pago: boolean;
+  dataPagamento?: string;
 }
 
 export interface CargoCadastro {
@@ -156,7 +172,17 @@ export interface CargoCadastro {
 export interface ModeloRateioCargo {
   cargo: string;
   taxa_comissao: number;
+  taxa_premio?: number;
   nome?: string;
+}
+
+export interface CommissionedParty {
+  role: string;
+  name: string;
+  percentage: number;
+  taxaPremio?: number;
+  deduction?: number;
+  hideAndSum?: boolean;
 }
 
 export interface Empreendimento {
@@ -265,6 +291,8 @@ export const EXTRACTION_SCHEMA = {
           valorUnitario: { type: Type.NUMBER },
           vencimento: { type: Type.STRING },
           valorTotal: { type: Type.NUMBER },
+          deducao: { type: Type.NUMBER },
+          tipoDeducao: { type: Type.STRING },
         },
         required: ["quantidade", "tipo", "valorUnitario", "valorTotal"],
       },

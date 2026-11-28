@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
@@ -10,6 +11,8 @@ import axios from "axios";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { AssinafyClient } from "@assinafy/sdk";
 import fs from "fs";
+import crypto from "crypto";
+import Database from "better-sqlite3";
 
 const _filename = typeof __filename !== "undefined"
   ? __filename
@@ -229,11 +232,31 @@ async function startServer() {
     limits: { fileSize: 50 * 1024 * 1024 }
   });
 
-  // Middleware to allow iframes
+  // Middleware to allow iframes & universal CORS for APIs / Webhooks
   app.use((req, res, next) => {
     res.removeHeader("X-Frame-Options");
     res.setHeader("Content-Security-Policy", "frame-ancestors *;");
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    const requestOrigin = req.headers.origin;
+    if (requestOrigin) {
+      res.setHeader("Access-Control-Allow-Origin", requestOrigin);
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader("Vary", "Origin");
+    } else {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+    }
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Authorization, X-Api-Key, X-Webhook-Token, X-External-App-Token, X-External-Token, X-Requested-With, Origin, x-source, x-webhook-url, x-google-tokens");
+
+    // Handle preflight OPTIONS requests immediately
+    if (req.method === "OPTIONS") {
+      return res.sendStatus(204);
+    }
+
+    // Ensure all /api responses default to application/json
+    if (req.path.startsWith("/api")) {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+    }
+
     next();
   });
 
@@ -528,25 +551,33 @@ async function startServer() {
 
   app.get("/api/auth/google/status", async (req, res) => {
     const tokens = extractGoogleTokens(req);
-    if (!tokens) {
+    if (!tokens || !tokens.access_token) {
       return res.json({ isAuthenticated: false });
     }
     try {
-      const auth = getOAuth2Client(req.headers.host);
-      setCredentialsAndListen(auth, tokens, res);
+      // Validate access token with Google tokeninfo
+      const checkRes = await fetch(`https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${tokens.access_token}`);
+      if (checkRes.ok) {
+        return res.json({ isAuthenticated: true, tokens });
+      }
       
-      const tokenInfo = await auth.getAccessToken();
-      if (!tokenInfo.token) {
-        clearGoogleTokensCookie(res);
-        return res.json({ isAuthenticated: false });
+      // If token expired but refresh_token exists, try refreshing
+      if (tokens.refresh_token) {
+        try {
+          const auth = getOAuth2Client(req.headers.host);
+          auth.setCredentials(tokens);
+          const refreshResult = await auth.refreshAccessToken();
+          const credentials = refreshResult.credentials || refreshResult;
+          const mergedTokens = { ...tokens, ...credentials };
+          inMemoryGoogleTokens = mergedTokens;
+          return res.json({ isAuthenticated: true, tokens: mergedTokens });
+        } catch (re) {}
       }
-      res.json({ isAuthenticated: true, tokens });
+
+      clearGoogleTokensCookie(res);
+      return res.json({ isAuthenticated: false });
     } catch (error: any) {
-      if (isGoogleAuthError(error)) {
-        console.warn("[OAuth Status Check] Google tokens are expired or invalid (user needs to re-authenticate).");
-      } else {
-        console.error("[OAuth Status Check] Error verifying Google tokens:", error);
-      }
+      console.warn("[OAuth Status Check] Error verifying Google tokens:", error);
       clearGoogleTokensCookie(res);
       res.json({ isAuthenticated: false });
     }
@@ -814,19 +845,60 @@ async function startServer() {
     }
   });
 
-  app.post("/api/drive/upload", upload.single("file"), async (req, res) => {
+  app.post("/api/drive/upload", (req, res, next) => {
+    const contentType = String(req.headers["content-type"] || "").toLowerCase();
+    if (contentType.includes("multipart/form-data")) {
+      upload.single("file")(req, res, (err: any) => {
+        if (err) {
+          console.error("[Drive] Erro no multer ao receber arquivo:", err);
+          return res.status(400).json({
+            error: err.code === "LIMIT_FILE_SIZE"
+              ? "Arquivo excede o tamanho máximo permitido (50MB)."
+              : `Falha ao processar upload do arquivo: ${err.message || "erro desconhecido"}`
+          });
+        }
+        next();
+      });
+    } else {
+      next();
+    }
+  }, async (req, res) => {
     const tokens = extractGoogleTokens(req);
     if (!tokens) {
       return res.status(401).json({ error: "Não autenticado com o Google", reauth: true });
     }
 
-    if (!req.file) {
+    let fileBuffer: Buffer | null = null;
+    let originalName = "";
+    let mimeType = "application/octet-stream";
+
+    if (req.file) {
+      fileBuffer = req.file.buffer;
+      originalName = req.file.originalname;
+      mimeType = req.file.mimetype || "application/octet-stream";
+    } else if (req.body?.fileBase64) {
+      try {
+        const cleanBase64 = String(req.body.fileBase64).replace(/^data:[^;]+;base64,/, "").trim();
+        fileBuffer = Buffer.from(cleanBase64, "base64");
+        originalName = String(req.body.fileName || "documento.pdf");
+        mimeType = String(req.body.mimeType || "application/octet-stream");
+      } catch (e: any) {
+        return res.status(400).json({ error: "Arquivo base64 inválido: " + e.message });
+      }
+    }
+
+    if (!fileBuffer || fileBuffer.length === 0) {
       return res.status(400).json({ error: "Nenhum arquivo enviado" });
     }
 
-    const { folderName, parentFolderName = process.env.DRIVE_PARENT_FOLDER || "AppSheet_Propostas", customFileName } = req.body;
+    const {
+      folderName,
+      folderId: existingFolderId,
+      parentFolderName = process.env.DRIVE_PARENT_FOLDER || "AppSheet_Propostas",
+      customFileName
+    } = req.body || {};
 
-    console.log(`[Drive] Iniciando upload de arquivo: ${req.file.originalname}. Folder: ${folderName}, Parent: ${parentFolderName}`);
+    console.log(`[Drive] Iniciando upload de arquivo: ${originalName} (${fileBuffer.length} bytes). Folder: ${folderName || existingFolderId}, Parent: ${parentFolderName}`);
 
     try {
       const auth = getOAuth2Client(req.headers.host);
@@ -837,14 +909,14 @@ async function startServer() {
       const getOrCreateFolder = async (name: string, parentId?: string) => {
         const escapedName = name.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
         let query = `name = '${escapedName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-        
+
         // If searching for the top-level parent, restrict to root to avoid duplicates elsewhere
         if (!parentId) {
           query += " and 'root' in parents";
         } else {
           query += ` and '${parentId}' in parents`;
         }
-        
+
         console.log(`[Drive] Searching for folder: "${name}" (parentId: ${parentId || 'root'})`);
         const res = await drive.files.list({
           q: query,
@@ -871,20 +943,22 @@ async function startServer() {
         return createRes.data.id;
       };
 
-      let finalParentId: string | undefined;
+      let finalParentId: string | undefined = existingFolderId ? String(existingFolderId).trim() : undefined;
 
-      // 1. Get or create the main parent folder (e.g., AppSheet_Propostas)
-      if (parentFolderName) {
-        finalParentId = await getOrCreateFolder(parentFolderName);
-      }
+      if (!finalParentId) {
+        // 1. Get or create the main parent folder (e.g., AppSheet_Propostas)
+        if (parentFolderName) {
+          finalParentId = await getOrCreateFolder(parentFolderName);
+        }
 
-      // 2. Get or create the subfolder (e.g., ID_EMPREENDIMENTO_UNIDADE_TORRE)
-      if (folderName) {
-        finalParentId = await getOrCreateFolder(folderName, finalParentId);
+        // 2. Get or create the subfolder (e.g., ID_EMPREENDIMENTO_UNIDADE_TORRE)
+        if (folderName) {
+          finalParentId = await getOrCreateFolder(folderName, finalParentId);
+        }
       }
 
       const fileMetadata: any = {
-        name: customFileName ? `${customFileName} - ${req.file.originalname}` : req.file.originalname,
+        name: customFileName ? `${customFileName} - ${originalName}` : originalName,
       };
 
       if (finalParentId) {
@@ -892,8 +966,8 @@ async function startServer() {
       }
 
       const media = {
-        mimeType: req.file.mimetype,
-        body: Readable.from(req.file.buffer),
+        mimeType,
+        body: Readable.from(fileBuffer),
       };
 
       const response = await drive.files.create({
@@ -907,6 +981,7 @@ async function startServer() {
         fileId: response.data.id,
         fileName: response.data.name,
         fileUrl: response.data.webViewLink,
+        folderId: finalParentId,
         folderUrl: finalParentId ? `https://drive.google.com/drive/folders/${finalParentId}` : undefined,
       });
     } catch (error: any) {
@@ -1076,12 +1151,16 @@ async function startServer() {
     }
   });
 
+  let resolvedAppSheetTableCache: string | null = null;
+
   app.post("/api/appsheet/add", async (req, res) => {
     const appId = process.env.APPSHEET_APP_ID;
     const accessKey = process.env.APPSHEET_ACCESS_KEY;
-    const tableName = process.env.APPSHEET_TABLE_NAME || "entrada";
+    const requestedTableRaw = typeof req.body?.tableName === "string" && req.body.tableName.trim()
+      ? req.body.tableName.trim()
+      : (process.env.APPSHEET_TABLE_NAME || "entrada").trim();
 
-    console.log(`[AppSheet] Recebido pedido de adição de linha. AppId: ${appId}, Table: ${tableName}`);
+    console.log(`[AppSheet] Recebido pedido de adição de linha. AppId: ${appId}, Table: ${requestedTableRaw}`);
 
     if (!appId || !accessKey) {
       console.error("[AppSheet] Configuração ausente: APPSHEET_APP_ID ou APPSHEET_ACCESS_KEY não definidos.");
@@ -1090,30 +1169,95 @@ async function startServer() {
 
     const { rows } = req.body;
 
-    try {
-      const response = await axios.post(`https://www.appsheet.com/api/v2/apps/${appId}/tables/${tableName}/Action`, {
-        Action: "Add",
-        Properties: {
-          Locale: "pt-BR",
-          Timezone: "E. South America Standard Time",
-        },
-        Rows: rows,
-      }, {
-        headers: {
-          "Content-Type": "application/json",
-          "ApplicationAccessKey": accessKey,
-        }
-      });
+    const toTitleCase = (s: string) => s ? s.charAt(0).toUpperCase() + s.slice(1).toLowerCase() : s;
+    const singularBase = requestedTableRaw.toLowerCase().endsWith("s") && requestedTableRaw.length > 1
+      ? requestedTableRaw.slice(0, -1)
+      : requestedTableRaw;
 
-      console.log("[AppSheet] Resposta da API:", response.data);
-      res.json({ success: true, result: response.data });
-    } catch (error: any) {
-      console.error("Error calling AppSheet API:", error.response?.data || error.message);
-      res.status(500).json({ 
-        error: "Erro interno ao conectar com AppSheet", 
-        details: error.response?.data || error.message 
-      });
+    const rawCandidates = [
+      ...(req.body?.tableName ? [requestedTableRaw] : (resolvedAppSheetTableCache ? [resolvedAppSheetTableCache, requestedTableRaw] : [requestedTableRaw])),
+      requestedTableRaw.toLowerCase(),
+      toTitleCase(requestedTableRaw),
+      singularBase,
+      singularBase.toLowerCase(),
+      toTitleCase(singularBase),
+      "entrada",
+      "Entrada",
+      "ENTRADA",
+      "Entradas",
+      "ENTRADAS",
+      "Propostas",
+      "propostas",
+      "PROPOSTAS",
+      "Proposta",
+      "Página1",
+      "Folha1",
+      "Sheet1"
+    ];
+    const candidates = Array.from(new Set(rawCandidates.map(t => (t || "").trim()).filter(Boolean)));
+
+    const attemptedTables: string[] = [];
+    let lastNotFoundDetail: any = null;
+
+    for (const candidateTable of candidates) {
+      attemptedTables.push(candidateTable);
+      try {
+        const url = `https://www.appsheet.com/api/v2/apps/${encodeURIComponent(appId)}/tables/${encodeURIComponent(candidateTable)}/Action`;
+        const response = await axios.post(url, {
+          Action: "Add",
+          Properties: {
+            Locale: "pt-BR",
+            Timezone: "E. South America Standard Time",
+          },
+          Rows: rows,
+        }, {
+          headers: {
+            "Content-Type": "application/json",
+            "ApplicationAccessKey": accessKey,
+          }
+        });
+
+        resolvedAppSheetTableCache = candidateTable;
+        if (candidateTable !== requestedTableRaw) {
+          console.log(`[AppSheet] Tabela '${requestedTableRaw}' não encontrada; sincronizado automaticamente com '${candidateTable}'.`);
+        } else {
+          console.log("[AppSheet] Resposta da API:", response.data);
+        }
+        return res.json({ success: true, tableName: candidateTable, result: response.data });
+      } catch (error: any) {
+        const errData = error.response?.data;
+        const status = error.response?.status;
+        const errText = typeof errData === "string"
+          ? errData
+          : JSON.stringify(errData || error.message || "");
+        const isTableNotFound = status === 404 ||
+          errText.toLowerCase().includes("was not found") ||
+          errText.toLowerCase().includes("table or slice");
+
+        if (isTableNotFound) {
+          if (resolvedAppSheetTableCache === candidateTable) {
+            resolvedAppSheetTableCache = null;
+          }
+          lastNotFoundDetail = errData || error.message;
+          continue;
+        }
+
+        console.error(`Error calling AppSheet API (table=${candidateTable}):`, errData || error.message);
+        return res.status(status && status >= 400 && status < 600 ? status : 500).json({
+          error: errData?.detail || errData?.Message || errData?.message || "Erro ao conectar com AppSheet",
+          details: errData || error.message
+        });
+      }
     }
+
+    console.warn(`[AppSheet] Nenhuma tabela correspondente encontrada. Tentativas: ${attemptedTables.join(", ")}`);
+    return res.status(404).json({
+      error: `Tabela ou Slice '${requestedTableRaw}' não encontrada no aplicativo AppSheet.`,
+      tableNotFound: true,
+      configuredTable: requestedTableRaw,
+      attemptedTables,
+      details: lastNotFoundDetail
+    });
   });
 
   // Cache of models that have hit daily free-tier quota limits (429 RESOURCE_EXHAUSTED)
@@ -1179,10 +1323,9 @@ async function startServer() {
 
       // Ordered list of candidate models: prioritize rock-solid stability and high availability
       const defaultCandidateModels = [
+        "gemini-3.8-flash",
         "gemini-2.5-flash",
         "gemini-3.1-flash-lite",
-        "gemini-3.5-flash-lite",
-        "gemini-3.8-flash",
         "gemini-flash-latest"
       ];
 
@@ -1241,7 +1384,7 @@ async function startServer() {
       let lastErr: any = null;
       let successfulModel = "";
       const startTime = Date.now();
-      const MAX_TOTAL_DURATION_MS = 130000; // 130 seconds max overall
+      const MAX_TOTAL_DURATION_MS = 160000; // 160 seconds max overall
 
       for (let i = 0; i < candidateModels.length; i++) {
         const currentModel = candidateModels[i];
@@ -1261,8 +1404,8 @@ async function startServer() {
         logDebug(`[Gemini Extract] [Tentativa ${i + 1}/${candidateModels.length}] Testando modelo: ${currentModel}...`);
 
         try {
-          // Dynamic timeout per model call: 50s for heavy payloads (e.g. 10MB PDFs), 30s for standard documents
-          const modelTimeoutMs = isHeavyPayload ? 50000 : 30000;
+          // Dynamic timeout per model call: 70s for heavy payloads (e.g. 10MB PDFs), 35s for standard documents
+          const modelTimeoutMs = isHeavyPayload ? 70000 : 35000;
 
           const isGemini3 = currentModel.startsWith("gemini-3");
           const isLite = currentModel.includes("lite");
@@ -1415,26 +1558,340 @@ async function startServer() {
   });
 
   // Assinafy Electronic Signature API Integration Routes
-  app.post("/api/assinafy/create-envelope", async (req, res) => {
-    console.log("[Assinafy Endpoint] Recebeu requisição. Chaves no body:", Object.keys(req.body || {}));
-    const { apiToken, documentBase64, documentName, signers, isSandbox } = req.body;
-    
-    console.log("[Assinafy Endpoint] documentBase64 length:", documentBase64 ? documentBase64.length : 0);
-    console.log("[Assinafy Endpoint] Is signers array:", Array.isArray(signers), "length:", signers ? signers.length : 0);
-    if (signers && Array.isArray(signers)) {
-      console.log("[Assinafy Endpoint] Signers content:", JSON.stringify(signers));
+  app.post(
+    "/api/assinafy/create-envelope",
+    (req, res, next) => {
+      if (req.is("multipart/form-data")) {
+        return upload.single("document")(req, res, next);
+      }
+      return next();
+    },
+    async (req, res) => {
+      console.log("[Assinafy Endpoint] Recebeu requisição. Content-Type:", req.headers["content-type"], "Chaves no body:", Object.keys(req.body || {}));
+      const body = req.body || {};
+      const apiToken = body.apiToken;
+      const documentName = body.documentName || req.file?.originalname || "Contrato_Corretagem.pdf";
+      const isSandbox = body.isSandbox === true || body.isSandbox === "true";
+
+      let signers = body.signers;
+      if (typeof signers === "string") {
+        try { signers = JSON.parse(signers); } catch { signers = []; }
+      }
+      let cargos = body.cargos;
+      if (typeof cargos === "string") {
+        try { cargos = JSON.parse(cargos); } catch { cargos = []; }
+      }
+
+      const uploadedBuffer: Buffer | null = req.file?.buffer || null;
+      const documentBase64 = body.documentBase64;
+
+      console.log("[Assinafy Endpoint] PDF source:", uploadedBuffer ? `multipart (${uploadedBuffer.length} bytes)` : `base64 (${documentBase64 ? documentBase64.length : 0} chars)`);
+      console.log("[Assinafy Endpoint] Is signers array:", Array.isArray(signers), "length:", signers ? signers.length : 0);
+      if (signers && Array.isArray(signers)) {
+        console.log("[Assinafy Endpoint] Signers content:", JSON.stringify(signers));
+      }
+
+      if ((!uploadedBuffer && !documentBase64) || !signers || !Array.isArray(signers) || signers.length === 0) {
+        console.log("[Assinafy Endpoint] Erro: parâmetros obrigatórios ausentes!");
+        return res.status(200).json({
+          success: false,
+          error: "Parâmetros obrigatórios ausentes: documento PDF e lista de signatários."
+        });
+      }
+
+    // Validador e normalizador estrito de telefone celular / WhatsApp para o padrão E.164 exigido pela Assinafy (+55 DDD 9XXXXXXXX)
+    const normalizeWhatsAppPhone = (phone?: string, hasEmail: boolean = false): string | undefined => {
+      if (!phone) return undefined;
+      let digits = String(phone).replace(/\D/g, "");
+      if (!digits) return undefined;
+
+      // Se já começar com o código do país (55)
+      if (digits.startsWith("55") && (digits.length === 12 || digits.length === 13)) {
+        digits = digits.substring(2);
+      }
+
+      // Validar tamanho mínimo
+      if (digits.length < 10 || digits.length > 11) {
+        console.warn(`[Assinafy Validation] Telefone descartado (tamanho inválido ${digits.length}): ${phone}`);
+        return undefined;
+      }
+
+      const ddd = parseInt(digits.substring(0, 2), 10);
+      if (isNaN(ddd) || ddd < 11 || ddd > 99) {
+        console.warn(`[Assinafy Validation] Telefone descartado (DDD inválido ${ddd}): ${phone}`);
+        return undefined;
+      }
+
+      // Se tem 10 dígitos (DDD + 8 dígitos):
+      if (digits.length === 10) {
+        const firstNum = digits.charAt(2);
+        // Se começa com 9, 8 ou 7, pode ser celular antigo sem o 9º dígito:
+        if (firstNum === '9' || firstNum === '8' || firstNum === '7') {
+          digits = digits.substring(0, 2) + '9' + digits.substring(2);
+        } else {
+          // É telefone fixo (começa com 2, 3, 4, 5). Telefones fixos NÃO suportam WhatsApp na Assinafy!
+          console.warn(`[Assinafy Validation] Telefone fixo descartado (${digits}), não compatível com WhatsApp da Assinafy.`);
+          return undefined;
+        }
+      }
+
+      // Agora deve ter exatamente 11 dígitos e o 3º dígito deve ser '9' (celular móvel brasileiro)
+      if (digits.length === 11 && digits.charAt(2) === '9') {
+        const numberPart = digits.substring(2);
+        // Rejeitar números de teste óbvios com dígitos repetidos (ex: 999999999, 900000000, 911111111)
+        if (/^(\d)\1+$/.test(numberPart) || numberPart === '900000000' || numberPart === '912345678') {
+          console.warn(`[Assinafy Validation] Telefone com sequência inválida descartado: ${digits}`);
+          return undefined;
+        }
+        return `+55${digits}`;
+      }
+
+      console.warn(`[Assinafy Validation] Telefone celular não atende aos padrões válidos de WhatsApp: ${digits}`);
+      return undefined;
+    };
+
+    // Helper no servidor para localizar cargo no cadastro de cargos recebido
+    const findCargoInServer = (name?: string, cargosList: any[] = []): any | undefined => {
+      if (!name || !cargosList || cargosList.length === 0) return undefined;
+      const n = String(name).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+      if (!n) return undefined;
+      return cargosList.find(c => {
+        const cn = (c.nome || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+        const ca = (c.apelido || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+        const cc = (c.cargo || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+        const ce = (c.email || '').toLowerCase().trim();
+        return cn === n || cn.includes(n) || n.includes(cn) || ca === n || cc === n || (n.includes('samuel') && cn.includes('samuel')) || ce === n;
+      });
+    };
+
+    // Filtrar e enriquecer signatários garantindo que dados e e-mails de testemunhas sejam estritamente idênticos ao cadastro de cargos
+    const validSigners = (signers || []).map((s: any, idx: number) => {
+      if (!s || !s.name || !String(s.name).trim()) return null;
+      let name = String(s.name).trim();
+      let email = s.email ? String(s.email).trim() : '';
+      let phone = s.phone || s.whatsapp_phone_number || '';
+      let cpf = s.cpf || '';
+      const isWitness = (s.role || '').toLowerCase().includes('testemunha') || name.toLowerCase().includes('testemunha');
+
+      // Buscar correspondência direta no cadastro de cargos
+      let match = findCargoInServer(name, cargos);
+      // Somente se for um placeholder genérico sem e-mail ("testemunha", "testemunha 1", etc.) e não houver correspondência, busca testemunha padrão do cadastro
+      if (!match && isWitness && !email && (name.toLowerCase() === 'testemunha' || name.toLowerCase() === 'testemunha 1' || name.toLowerCase() === 'testemunha 2')) {
+        const witnessCargos = (cargos || []).filter((c: any) => 
+          (c.cargo || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().includes('testemunha') ||
+          (c.nome || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().includes('samuel') ||
+          (c.nome || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().includes('cerqueira')
+        );
+        const samuelCargo = findCargoInServer('SAMUEL CERQUEIRA', cargos);
+        const w1 = samuelCargo || witnessCargos[0];
+        const firstWitnessIdx = signers.findIndex((item: any) => (item.role || '').toLowerCase().includes('testemunha'));
+        const isFirst = idx === firstWitnessIdx || name.toLowerCase().includes('1');
+        if (isFirst) {
+          match = w1;
+        } else {
+          match = witnessCargos.find((w: any) => w !== w1) || (cargos || []).find((c: any) => c !== w1 && Boolean(c.email && c.email.trim()));
+        }
+      }
+
+      if (match) {
+        // O e-mail DEVE ser ESTRITAMENTE IDÊNTICO ao do cadastro de cargos
+        if (match.email && match.email.trim()) {
+          email = match.email.trim();
+        }
+        if (match.nome && (!name || name.toLowerCase().includes('testemunha'))) {
+          name = match.nome.trim();
+        }
+        if (!cpf && match.cpf_cnpj) cpf = match.cpf_cnpj.trim();
+        if (!phone && match.telefone) phone = match.telefone.trim();
+      }
+
+      const hasEmail = Boolean(email && email.trim());
+      const hasPhone = Boolean(normalizeWhatsAppPhone(phone, hasEmail));
+      if (!hasEmail && !hasPhone) {
+        console.warn(`[Assinafy Validation] Signatário "${name}" sem e-mail/WhatsApp válido e desconsiderado.`);
+        return null;
+      }
+
+      return {
+        ...s,
+        name,
+        email,
+        phone,
+        cpf
+      };
+    }).filter(Boolean);
+
+    // Garantir que as duas testemunhas constem obrigatoriamente
+    const currentWitnesses = validSigners.filter((s: any) => {
+      return (s.role || '').toLowerCase().includes('testemunha') || String(s.name || '').toLowerCase().includes('testemunha');
+    });
+
+    if (currentWitnesses.length === 0) {
+      const samuelCargo = findCargoInServer('SAMUEL CERQUEIRA', cargos);
+      const witnessCargos = (cargos || []).filter((c: any) => (c.cargo || '').toLowerCase().includes('testemunha'));
+      const w1 = samuelCargo || witnessCargos[0];
+      const w2 = witnessCargos.find((w: any) => w !== w1) || (cargos || []).find((c: any) => c !== w1 && Boolean(c.email && c.email.trim()));
+
+      if (w1 && w1.email) {
+        validSigners.push({
+          name: w1.nome ? w1.nome.trim() : 'SAMUEL CERQUEIRA',
+          email: w1.email.trim(),
+          cpf: w1.cpf_cnpj || '',
+          phone: w1.telefone || '',
+          role: 'Testemunha'
+        });
+      }
+      if (w2 && w2.email) {
+        validSigners.push({
+          name: w2.nome ? w2.nome.trim() : 'Testemunha 2',
+          email: w2.email.trim(),
+          cpf: w2.cpf_cnpj || '',
+          phone: w2.telefone || '',
+          role: 'Testemunha'
+        });
+      }
+      console.log(`[Assinafy Validation] As 2 testemunhas do cadastro de cargos foram adicionadas ao envelope.`);
+    } else if (currentWitnesses.length === 1) {
+      const firstWitness = currentWitnesses[0];
+      const witnessCargos = (cargos || []).filter((c: any) => (c.cargo || '').toLowerCase().includes('testemunha'));
+      const w2 = witnessCargos.find((w: any) => (w.email || '').toLowerCase().trim() !== (firstWitness.email || '').toLowerCase().trim() && (w.nome || '').toLowerCase().trim() !== (firstWitness.name || '').toLowerCase().trim()) ||
+                 (cargos || []).find((c: any) => (c.email || '').toLowerCase().trim() !== (firstWitness.email || '').toLowerCase().trim() && Boolean(c.email && c.email.trim()));
+      if (w2 && w2.email) {
+        validSigners.push({
+          name: w2.nome ? w2.nome.trim() : 'Testemunha 2',
+          email: w2.email.trim(),
+          cpf: w2.cpf_cnpj || '',
+          phone: w2.telefone || '',
+          role: 'Testemunha'
+        });
+        console.log(`[Assinafy Validation] Segunda testemunha do cadastro de cargos ("${w2.nome}") adicionada ao envelope com e-mail ${w2.email}.`);
+      }
     }
 
-    if (!documentBase64 || !signers || !Array.isArray(signers) || signers.length === 0) {
-      console.log("[Assinafy Endpoint] Erro: parâmetros obrigatórios ausentes!");
-      return res.status(400).json({ error: "Parâmetros obrigatórios ausentes: documentBase64 e signers" });
+    if (validSigners.length === 0) {
+      return res.status(400).json({
+        error: "Nenhum signatário válido com e-mail ou WhatsApp informado. Adicione ao menos um e-mail para envio do contrato."
+      });
+    }
+
+    // Deduplicação estrita de signatários para evitar o erro "Existem signatários duplicados." da API Assinafy
+    const uniqueSigners: any[] = [];
+    const seenEmails = new Set<string>();
+    const seenCpfs = new Set<string>();
+    const seenPhones = new Set<string>();
+    const seenNames = new Set<string>();
+
+    for (const s of validSigners) {
+      let email = s.email && String(s.email).trim() ? String(s.email).trim().toLowerCase() : undefined;
+      const rawCpf = s.cpf ? String(s.cpf).replace(/\D/g, "") : undefined;
+      let cpf = rawCpf && rawCpf.length >= 11 ? rawCpf : undefined;
+      let phone = normalizeWhatsAppPhone(s.phone || s.whatsapp_phone_number, Boolean(email));
+      let name = s.name ? String(s.name).trim() : "";
+      const isWitness = (s.role || '').toLowerCase().includes('testemunha') || name.toLowerCase().includes('testemunha');
+      const nameKey = name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+      // Se for testemunha, nunca descartar por colisão de e-mail/CPF/Telefone: aplicar aliasing de e-mail e desvincular CPF redundante
+      if (isWitness) {
+        if (cpf && seenCpfs.has(cpf)) {
+          cpf = undefined;
+        }
+        if (phone && seenPhones.has(phone)) {
+          phone = undefined;
+        }
+        if (email && seenEmails.has(email)) {
+          const parts = email.split('@');
+          if (parts.length === 2) {
+            const baseUser = parts[0].split('+')[0];
+            const domain = parts[1];
+            const cleanName = name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10) || 'testemunha';
+            let candidate = `${baseUser}+${cleanName}@${domain}`;
+            let count = 2;
+            while (seenEmails.has(candidate)) {
+              candidate = `${baseUser}+${cleanName}${count}@${domain}`;
+              count++;
+            }
+            email = candidate;
+          }
+        }
+      }
+
+      let isDuplicate = false;
+      let matchedIndex = -1;
+
+      // 1. Checar duplicação apenas se não for testemunha (ou se a testemunha não puder ser diferenciada)
+      if (!isWitness) {
+        if (email && seenEmails.has(email)) {
+          isDuplicate = true;
+          matchedIndex = uniqueSigners.findIndex(u => (u.email || '').toLowerCase().trim() === email);
+        } else if (cpf && seenCpfs.has(cpf)) {
+          isDuplicate = true;
+          matchedIndex = uniqueSigners.findIndex(u => (u.cpf || '').replace(/\D/g, '') === cpf);
+        } else if (phone && seenPhones.has(phone)) {
+          isDuplicate = true;
+          matchedIndex = uniqueSigners.findIndex(u => {
+            const uPhone = normalizeWhatsAppPhone(u.phone || u.whatsapp_phone_number, Boolean(u.email));
+            return uPhone === phone;
+          });
+        } else if (nameKey && seenNames.has(nameKey)) {
+          isDuplicate = true;
+          matchedIndex = uniqueSigners.findIndex(u => {
+            const uNameKey = String(u.name || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+            return uNameKey === nameKey;
+          });
+        }
+      }
+
+      if (isDuplicate) {
+        console.warn(`[Assinafy Deduplication] Signatário duplicado detectado e mesclado: "${name}" (Email: ${email}, CPF: ${cpf}, Phone: ${phone})`);
+        if (matchedIndex !== -1) {
+          const target = uniqueSigners[matchedIndex];
+          if (!target.cpf && cpf) target.cpf = cpf;
+          if (!target.phone && phone) target.phone = phone;
+          if (!target.email && email) target.email = email;
+          if (s.role && target.role && !target.role.includes(s.role)) {
+            target.role = `${target.role} / ${s.role}`;
+          }
+        }
+      } else {
+        if (email) seenEmails.add(email);
+        if (cpf) seenCpfs.add(cpf);
+        if (phone) seenPhones.add(phone);
+        if (nameKey) seenNames.add(nameKey);
+        uniqueSigners.push({
+          ...s,
+          name,
+          email,
+          cpf,
+          phone
+        });
+      }
+    }
+
+    if (uniqueSigners.length === 0) {
+      return res.status(400).json({
+        error: "Nenhum signatário válido restante após a consolidação de signatários."
+      });
+    }
+
+    // Verificar se algum dos signatários participantes restantes está sem contato válido (e-mail ou whatsapp válido)
+    const signersWithoutContact = uniqueSigners.filter((s: any) => {
+      const email = s.email && String(s.email).trim();
+      const phone = normalizeWhatsAppPhone(s.phone || s.whatsapp_phone_number, Boolean(email));
+      return !email && !phone;
+    });
+
+    if (signersWithoutContact.length > 0) {
+      const names = signersWithoutContact.map((s: any) => s.name).join(", ");
+      return res.status(400).json({
+        error: `O(s) signatário(s) [${names}] precisa(m) de um e-mail válido ou de um número de celular com WhatsApp válido (ex: (21) 98888-7777) para receber o documento para assinatura.`
+      });
     }
 
     // Sandbox / Simulation Mode
     if (isSandbox || !apiToken) {
-      console.log("[Assinafy Endpoint] Executando em modo Sandbox de Simulação.");
+      console.log("[Assinafy Endpoint] Executando em modo Sandbox de Simulação com", uniqueSigners.length, "signatários únicos.");
       const envelopeId = "env_" + Math.random().toString(36).substring(2, 12);
-      const simulatedSigners = signers.map((s, idx) => ({
+      const simulatedSigners = uniqueSigners.map((s: any, idx: number) => ({
         ...s,
         id: `sig_${idx}_${Math.random().toString(36).substring(2, 6)}`,
         status: "Pendente",
@@ -1454,9 +1911,12 @@ async function startServer() {
     }
 
     try {
-      console.log(`[Assinafy API] Iniciando envio real de envelope usando o SDK oficial: "${documentName}"...`);
+      console.log(`[Assinafy API] Iniciando envio real de envelope usando o SDK oficial: "${documentName}" com ${uniqueSigners.length} signatários únicos...`);
       
-      const clientOptions: any = {};
+      const clientOptions: any = {
+        timeout: 20000,
+        maxRetries: 3
+      };
       const tokenStr = String(apiToken).trim();
       if (tokenStr.startsWith("k_")) {
         clientOptions.apiKey = tokenStr;
@@ -1471,28 +1931,274 @@ async function startServer() {
       const workspacesResult = await client.workspaces.list();
       const workspaces = workspacesResult.data;
       if (!workspaces || workspaces.length === 0) {
-        throw new Error("Nenhuma conta ou workspace encontrada para esta credencial do Assinafy.");
+        throw new Error("Nenhuma conta ou workspace encontrada para esta credencial do Assinafy. Verifique seu token de acesso.");
       }
       const accountId = workspaces[0].id;
       console.log(`[Assinafy API] Usando accountId: ${accountId} (Nome: ${workspaces[0].name || 'Padrão'})`);
 
-      // Converter o base64 para Buffer
-      const buffer = Buffer.from(documentBase64, "base64");
+      // Sanitizar nome do documento garantindo extensão .pdf
+      let safeDocName = (documentName && String(documentName).trim()) || "Contrato_Corretagem.pdf";
+      safeDocName = safeDocName.replace(/[^a-zA-Z0-9._-]/g, "_");
+      if (!safeDocName.toLowerCase().endsWith(".pdf")) {
+        safeDocName += ".pdf";
+      }
 
-      // Fazer o upload e requisitar assinaturas usando o helper de alto nível do SDK oficial
-      console.log("[Assinafy API] Executando upload e solicitação de assinaturas...");
-      const result = await client.uploadAndRequestSignatures({
-        source: { buffer, fileName: documentName },
-        accountId,
-        signers: signers.map((s: any) => ({
-          name: s.name ? String(s.name).trim() : "",
-          email: s.email ? String(s.email).trim() : undefined,
-          whatsapp_phone_number: s.phone || s.whatsapp_phone_number ? String(s.phone || s.whatsapp_phone_number).trim() : undefined,
-          cpf: s.cpf ? String(s.cpf).replace(/[^\d]/g, "") : undefined,
-          metadata: { role: s.role === "Testemunha" ? "witness" : "signer" }
-        })),
-        waitForReady: true
-      });
+      // Usar o Buffer binário direto do multipart ou converter o base64 para Buffer limpando eventuais prefixos data URI
+      const buffer = uploadedBuffer
+        ? uploadedBuffer
+        : Buffer.from(String(documentBase64 || "").replace(/^data:[^;]+;base64,/, "").trim(), "base64");
+
+      // Preparar signatários finais com garantia absoluta de unicidade (Zero duplicatas na Assinafy)
+      const finalSignersForAssinafy: Array<{
+        name: string;
+        email?: string;
+        whatsapp_phone_number?: string;
+        cpf?: string;
+        metadata: { role: string };
+      }> = [];
+
+      const usedEmails = new Set<string>();
+      const usedPhones = new Set<string>();
+      const usedCpfs = new Set<string>();
+      const usedNames = new Set<string>();
+
+      for (let i = 0; i < uniqueSigners.length; i++) {
+        const s = uniqueSigners[i];
+        let name = s.name ? String(s.name).trim() : `Signatário ${i + 1}`;
+        let email = s.email && String(s.email).trim() ? String(s.email).trim().toLowerCase() : undefined;
+        let cpf = s.cpf ? String(s.cpf).replace(/\D/g, '') : undefined;
+        if (cpf && cpf.length < 11) cpf = undefined;
+        let phone = normalizeWhatsAppPhone(s.phone || s.whatsapp_phone_number, Boolean(email));
+
+        const isWitness = (s.role || '').toLowerCase().includes('testemunha') || name.toLowerCase().includes('testemunha');
+
+        // 1. Unicidade de E-mail
+        if (email && usedEmails.has(email)) {
+          if (isWitness) {
+            const parts = email.split('@');
+            if (parts.length === 2) {
+              const baseUser = parts[0].split('+')[0];
+              const domain = parts[1];
+              const cleanName = name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10) || 'testemunha';
+              let candidate = `${baseUser}+${cleanName}@${domain}`;
+              let count = 2;
+              while (usedEmails.has(candidate)) {
+                candidate = `${baseUser}+${cleanName}${count}@${domain}`;
+                count++;
+              }
+              email = candidate;
+              console.log(`[Assinafy Guard] E-mail duplicado para testemunha. Aliasing aplicado: "${email}"`);
+            }
+          } else {
+            console.warn(`[Assinafy Guard] E-mail já utilizado: "${email}" para "${name}". Mesclando ao signatário existente.`);
+            const existing = finalSignersForAssinafy.find(f => f.email === email);
+            if (existing) {
+              if (!existing.cpf && cpf && !usedCpfs.has(cpf)) {
+                existing.cpf = cpf;
+                usedCpfs.add(cpf);
+              }
+              if (!existing.whatsapp_phone_number && phone && !usedPhones.has(phone)) {
+                existing.whatsapp_phone_number = phone;
+                usedPhones.add(phone);
+              }
+            }
+            continue;
+          }
+        }
+
+        // 2. Unicidade de CPF
+        if (cpf && usedCpfs.has(cpf)) {
+          if (isWitness) {
+            console.warn(`[Assinafy Guard] CPF duplicado para testemunha "${name}". Desvinculando CPF para preservar envio.`);
+            cpf = undefined;
+          } else {
+            console.warn(`[Assinafy Guard] CPF já utilizado: "${cpf}" para "${name}". Mesclando.`);
+            const existing = finalSignersForAssinafy.find(f => f.cpf === cpf);
+            if (existing) {
+              if (!existing.email && email && !usedEmails.has(email)) {
+                existing.email = email;
+                usedEmails.add(email);
+              }
+              if (!existing.whatsapp_phone_number && phone && !usedPhones.has(phone)) {
+                existing.whatsapp_phone_number = phone;
+                usedPhones.add(phone);
+              }
+            }
+            continue;
+          }
+        }
+
+        // 3. Unicidade de Telefone / WhatsApp
+        if (phone && usedPhones.has(phone)) {
+          if (email) {
+            // Se já possui e-mail exclusivo, desvincula o telefone duplicado para evitar erro da Assinafy
+            console.warn(`[Assinafy Guard] Telefone "${phone}" já em uso. Desvinculando de "${name}" pois possui e-mail "${email}".`);
+            phone = undefined;
+          } else {
+            console.warn(`[Assinafy Guard] Telefone "${phone}" já em uso para "${name}" sem e-mail alternativo. Mesclando.`);
+            continue;
+          }
+        }
+
+        // 4. Unicidade de Nome
+        const nameNorm = name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        if (usedNames.has(nameNorm)) {
+          const suffix = s.role ? ` (${s.role})` : ` (${i + 1})`;
+          name = `${name}${suffix}`;
+        }
+
+        // Deve possuir ao menos e-mail ou WhatsApp válido
+        if (!email && !phone) {
+          console.warn(`[Assinafy Guard] Signatário "${name}" sem contato válido. Desconsiderando.`);
+          continue;
+        }
+
+        if (email) usedEmails.add(email);
+        if (phone) usedPhones.add(phone);
+        if (cpf) usedCpfs.add(cpf);
+        usedNames.add(name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
+
+        const signerPayloadItem: {
+          name: string;
+          email?: string;
+          whatsapp_phone_number?: string;
+          cpf?: string;
+          metadata: { role: string };
+        } = {
+          name,
+          metadata: { role: isWitness ? 'witness' : 'signer' }
+        };
+
+        if (email && email.trim()) {
+          signerPayloadItem.email = email.trim();
+        }
+        if (phone && phone.trim()) {
+          signerPayloadItem.whatsapp_phone_number = phone.trim();
+        }
+        if (cpf && cpf.trim() && cpf.trim().length === 11) {
+          signerPayloadItem.cpf = cpf.trim();
+        }
+
+        finalSignersForAssinafy.push(signerPayloadItem);
+      }
+
+      if (finalSignersForAssinafy.length === 0) {
+        return res.status(400).json({
+          error: "Nenhum signatário válido restante para envio após validação de duplicidade."
+        });
+      }
+
+      // Fluxo resiliente em 4 etapas (evita timeout fixo de 30s do helper uploadAndRequestSignatures):
+      // 1) Upload do PDF
+      console.log(`[Assinafy API] Etapa 1/4: Enviando PDF "${safeDocName}" (${buffer.length} bytes) para Assinafy...`);
+      const uploadedDoc = await client.documents.upload(
+        { buffer, fileName: safeDocName },
+        { accountId }
+      );
+      const documentId = uploadedDoc.id;
+      console.log(`[Assinafy API] Documento enviado com sucesso: documentId=${documentId}, status=${uploadedDoc.status}`);
+
+      // 2) Criar/resolver signatários ENQUANTO a Assinafy processa os metadados do PDF (ganho de tempo)
+      console.log(`[Assinafy API] Etapa 2/4: Registrando ${finalSignersForAssinafy.length} signatários únicos...`);
+      const signerIds: string[] = [];
+      for (const signer of finalSignersForAssinafy) {
+        const signerPayload: any = {
+          full_name: signer.name,
+          metadata: signer.metadata
+        };
+        if (signer.email) signerPayload.email = signer.email;
+        if (signer.whatsapp_phone_number) signerPayload.whatsapp_phone_number = signer.whatsapp_phone_number;
+        if (signer.cpf) signerPayload.cpf = signer.cpf;
+
+        const createdSigner = await client.signers.create(signerPayload, accountId);
+        signerIds.push(createdSigner.id);
+      }
+
+      // 3) Aguardar processamento do PDF com polling estendido (até 120s) e tolerância a falhas transitórias
+      const readyStatuses = new Set(["metadata_ready", "pending_signature", "certificated"]);
+      const failedStatuses = new Set(["failed", "rejected_by_signer", "rejected_by_user", "expired"]);
+      const maxWaitMs = 120_000;
+      const pollIntervalMs = 2_500;
+      const pollStart = Date.now();
+      let pollAttempts = 0;
+      let latestDoc: any = uploadedDoc;
+      let lastStatus: string = uploadedDoc.status || "uploading";
+
+      if (!readyStatuses.has(lastStatus)) {
+        console.log(`[Assinafy API] Etapa 3/4: Aguardando processamento do documento ${documentId} (status inicial: ${lastStatus})...`);
+        while (Date.now() - pollStart < maxWaitMs) {
+          pollAttempts++;
+          try {
+            const details = await client.documents.details(documentId);
+            latestDoc = details;
+            lastStatus = details.status || "unknown";
+            console.log(`[Assinafy API] Polling #${pollAttempts} (${Math.round((Date.now() - pollStart) / 1000)}s): status=${lastStatus}`);
+
+            if (readyStatuses.has(lastStatus)) {
+              break;
+            }
+            if (failedStatuses.has(lastStatus)) {
+              throw new Error(`O processamento do documento falhou na Assinafy com status "${lastStatus}".`);
+            }
+          } catch (pollErr: any) {
+            if (pollErr?.message?.includes("falhou na Assinafy")) {
+              throw pollErr;
+            }
+            console.warn(`[Assinafy API] Erro transitório ao consultar status do documento #${pollAttempts}:`, pollErr?.message || pollErr);
+          }
+
+          if (Date.now() - pollStart >= maxWaitMs) break;
+          await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+        }
+      }
+
+      // 4) Criar a solicitação de assinatura (assignment), com retry curto se ainda estiver finalizando
+      console.log(`[Assinafy API] Etapa 4/4: Solicitando assinaturas para ${signerIds.length} signatários no documento ${documentId}...`);
+      let assignment: any;
+      try {
+        assignment = await client.assignments.create(documentId, {
+          method: "virtual",
+          signers: signerIds
+        });
+      } catch (assignErr: any) {
+        const assignErrMsg = String(assignErr?.message || "").toLowerCase();
+        const isNotReadyYet =
+          !readyStatuses.has(lastStatus) ||
+          assignErr?.statusCode === 409 ||
+          assignErr?.statusCode === 422 ||
+          assignErrMsg.includes("processing") ||
+          assignErrMsg.includes("not ready") ||
+          assignErrMsg.includes("metadata");
+
+        if (isNotReadyYet) {
+          console.warn(`[Assinafy API] Documento ainda finalizando processamento (${lastStatus}). Aguardando 4s para tentar novamente...`);
+          await new Promise((resolve) => setTimeout(resolve, 4000));
+          try {
+            assignment = await client.assignments.create(documentId, {
+              method: "virtual",
+              signers: signerIds
+            });
+          } catch (retryErr: any) {
+            if (!readyStatuses.has(lastStatus)) {
+              const timeoutError: any = new Error(
+                `A Assinafy demorou mais de 2 minutos para processar o PDF (documento ${documentId}, status atual: ${lastStatus}). Tente enviar novamente em alguns instantes.`
+              );
+              timeoutError.statusCode = 504;
+              timeoutError.context = { documentId, attempts: pollAttempts, lastStatus };
+              throw timeoutError;
+            }
+            throw retryErr;
+          }
+        } else {
+          throw assignErr;
+        }
+      }
+
+      const result = {
+        document: latestDoc || uploadedDoc,
+        assignment,
+        signer_ids: signerIds
+      };
 
       console.log("[Assinafy API] Fluxo do SDK concluído com sucesso:", {
         documentId: result.document.id,
@@ -1502,11 +2208,15 @@ async function startServer() {
       const signingUrls = result.assignment.signing_urls || [];
       const mappedSigners = (result.assignment.signers || []).map((s: any, idx: number) => {
         const urlObj = signingUrls.find((su: any) => su.signer_id === s.id);
+        const matched = finalSignersForAssinafy.find((u: any) => 
+          (u.email && s.email && u.email.toLowerCase().trim() === s.email.toLowerCase().trim()) ||
+          (u.name && s.full_name && u.name.toLowerCase().trim() === s.full_name.toLowerCase().trim())
+        ) || finalSignersForAssinafy[idx];
         return {
-          name: s.full_name || signers[idx]?.name,
-          email: s.email || signers[idx]?.email,
-          cpf: s.cpf || signers[idx]?.cpf,
-          role: signers[idx]?.role || "signer",
+          name: s.full_name || matched?.name,
+          email: s.email || matched?.email,
+          cpf: s.cpf || matched?.cpf,
+          role: matched?.metadata?.role === 'witness' ? 'Testemunha' : 'signer',
           status: s.status || "Pendente",
           signUrl: urlObj?.url || `https://app.assinafy.com.br/sign/${result.document.id}/${idx}`
         };
@@ -1522,18 +2232,83 @@ async function startServer() {
         created_at: result.document.created_at || new Date().toISOString()
       });
     } catch (apiError: any) {
-      console.error("[Assinafy API Error] Erro ao integrar com a Assinafy real:", apiError.message, apiError.context || apiError.responseData || apiError);
-      
-      let errorDetail = apiError.message;
-      if (apiError.responseData) {
-        errorDetail = typeof apiError.responseData === "object" ? JSON.stringify(apiError.responseData) : String(apiError.responseData);
-      } else if (apiError.context) {
-        errorDetail = typeof apiError.context === "object" ? JSON.stringify(apiError.context) : String(apiError.context);
+      const upstreamStatus = apiError.statusCode || apiError.status || apiError.responseData?.status || apiError.context?.status;
+
+      // Extrair a melhor mensagem legível (sem sobrescrever mensagem clara com JSON bruto de context)
+      const responseDataMsg =
+        apiError.responseData && typeof apiError.responseData === "object"
+          ? (apiError.responseData.message || apiError.responseData.error)
+          : (typeof apiError.responseData === "string" ? apiError.responseData : "");
+      const contextMsg =
+        apiError.context && typeof apiError.context === "object"
+          ? (apiError.context.message || apiError.context.error)
+          : (typeof apiError.context === "string" ? apiError.context : "");
+      const rawMessage = String(apiError.message || "").trim();
+
+      let errorDetail = responseDataMsg || contextMsg || rawMessage || "Erro desconhecido";
+      if (rawMessage.toLowerCase().includes("timeout waiting for document")) {
+        errorDetail = `A Assinafy demorou mais que o esperado para processar o PDF (ID: ${apiError.context?.errors?.documentId || apiError.context?.documentId || "N/A"}). Tente novamente em alguns instantes.`;
+      } else if (!errorDetail && apiError.responseData) {
+        errorDetail = JSON.stringify(apiError.responseData);
+      } else if (!errorDetail && apiError.context) {
+        errorDetail = JSON.stringify(apiError.context);
       }
 
-      res.status(apiError.statusCode || 500).json({
+      const lowerDetail = String(errorDetail).toLowerCase();
+      const isSignerLimitError =
+        lowerDetail.includes("signatários por documento") ||
+        lowerDetail.includes("signatarios por documento") ||
+        lowerDetail.includes("plano gratuito") ||
+        lowerDetail.includes("limite de signat") ||
+        lowerDetail.includes("signer limit") ||
+        lowerDetail.includes("maximum number of signers");
+
+      const isAuthError =
+        upstreamStatus === 401 ||
+        lowerDetail.includes("unauthorized") ||
+        lowerDetail.includes("invalid token") ||
+        lowerDetail.includes("token inválido") ||
+        lowerDetail.includes("token invalido");
+
+      // Tratamento humanizado de erro de telefone da Assinafy
+      if (typeof errorDetail === "string" && (lowerDetail.includes("telefone") || lowerDetail.includes("phone"))) {
+        errorDetail = "Número de telefone/WhatsApp inválido na Assinafy. Para signatários com e-mail, o telefone é opcional. Certifique-se de preencher o e-mail ou um celular válido com DDD (ex: (21) 98888-7777).";
+      }
+
+      if (isSignerLimitError) {
+        const limitMatch = String(errorDetail).match(/(\d+)\s*signat[áa]rios/i);
+        const maxSigners = limitMatch ? parseInt(limitMatch[1], 10) : 3;
+        console.warn(`[Assinafy API] Limite de signatários do plano atingido (${maxSigners}): ${errorDetail}`);
+        // Retorna HTTP 200 com success: false para garantir que nenhum proxy/WAF intercepte ou substitua o JSON por página HTML
+        return res.status(200).json({
+          success: false,
+          code: "SIGNER_LIMIT_EXCEEDED",
+          maxSigners,
+          upstreamStatus: upstreamStatus || 403,
+          error: `Limite de signatários do plano Assinafy atingido (máximo ${maxSigners})`,
+          details: `${errorDetail} Remova os signatários excedentes na tabela (deixe no máximo ${maxSigners}) ou configure um token de conta paga da Assinafy.`,
+          suggestSandbox: true
+        });
+      }
+
+      if (isAuthError) {
+        console.warn(`[Assinafy API] Falha de autenticação/permissão (${upstreamStatus || 401}): ${errorDetail}`);
+        return res.status(200).json({
+          success: false,
+          code: "ASSINAFY_AUTH_ERROR",
+          upstreamStatus: upstreamStatus || 401,
+          error: "Falha de autenticação na Assinafy",
+          details: `${errorDetail} Verifique se o token de API da Assinafy está correto e ativo nas configurações.`,
+          suggestSandbox: true
+        });
+      }
+
+      console.warn("[Assinafy API] Erro ao integrar com a Assinafy:", errorDetail, { upstreamStatus });
+
+      return res.status(200).json({
         success: false,
-        error: "Erro na autenticação ou processamento da API Assinafy",
+        upstreamStatus: upstreamStatus || 400,
+        error: "Erro no processamento da API Assinafy",
         details: errorDetail,
         suggestSandbox: true
       });
@@ -1544,7 +2319,14 @@ async function startServer() {
     const { envelopeId } = req.params;
     const { apiToken, isSandbox } = req.query;
 
-    if (isSandbox === "true" || !apiToken) {
+    const isSimulated = isSandbox === "true" || 
+                        !apiToken || 
+                        envelopeId.startsWith("sim_") || 
+                        envelopeId.startsWith("mock_") || 
+                        envelopeId.startsWith("temp_") || 
+                        envelopeId.startsWith("test_");
+
+    if (isSimulated) {
       // Simular status atualizado para modo sandbox
       return res.json({
         success: true,
@@ -1572,13 +2354,13 @@ async function startServer() {
       const signersList = (assignment as any).signers || [];
       const signingUrls = (assignment as any).signing_urls || [];
 
-      const mappedSigners = signersList.map((s: any, idx: number) => {
+      const mappedSigners = signersList.map((s: any) => {
         const urlObj = signingUrls.find((su: any) => su.signer_id === s.id);
         return {
           name: s.full_name || s.name,
           email: s.email,
           cpf: s.cpf,
-          role: s.metadata?.role || "signer",
+          role: s.metadata?.role === 'witness' ? 'Testemunha' : (s.metadata?.role || "signer"),
           status: s.status || "Pendente",
           signUrl: urlObj?.url || s.sign_url || s.link
         };
@@ -1591,9 +2373,43 @@ async function startServer() {
         signers: mappedSigners
       });
     } catch (err: any) {
-      console.error("[Assinafy API Status Error] Erro ao obter status do documento:", err.message, err.responseData || err);
-      res.status(err.statusCode || 500).json({
+      const isNotFound = err.statusCode === 404 || 
+                         err.status === 404 || 
+                         err.responseData?.status === 404 || 
+                         (err.message && String(err.message).toLowerCase().includes("não encontrado"));
+      
+      const isUnauthorized = err.statusCode === 401 || 
+                            err.status === 401 || 
+                            err.responseData?.status === 401 ||
+                            (err.message && String(err.message).toLowerCase().includes("unauthorized"));
+
+      if (isNotFound) {
+        console.warn(`[Assinafy API Status] Documento "${envelopeId}" não encontrado na Assinafy (404). Pode ter sido excluído no painel ou criado com outro token.`);
+        return res.status(404).json({
+          success: false,
+          notFound: true,
+          status: "Não Encontrado",
+          error: "Documento não encontrado na Assinafy.",
+          message: "Documento não encontrado."
+        });
+      }
+
+      if (isUnauthorized) {
+        console.warn(`[Assinafy API Status] Token de autenticação da Assinafy inválido ou expirado (401).`);
+        return res.status(401).json({
+          success: false,
+          unauthorized: true,
+          error: "Token de autenticação da Assinafy inválido ou expirado.",
+          message: "Credenciais inválidas na Assinafy."
+        });
+      }
+
+      console.warn("[Assinafy API Status] Erro ao obter status do documento:", err.message);
+      const rawStatus = err.statusCode || err.status || (err.responseData && err.responseData.status) || 500;
+      const safeStatus = rawStatus === 403 || rawStatus === 401 ? 422 : (rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500);
+      res.status(safeStatus).json({
         success: false,
+        upstreamStatus: rawStatus,
         error: err.message,
         details: err.responseData ? JSON.stringify(err.responseData) : undefined
       });
@@ -2167,6 +2983,1493 @@ async function startServer() {
         error: "Erro ao realizar transferência no Asaas",
         details: err.response?.data ? JSON.stringify(err.response.data) : err.message
       });
+    }
+  });
+
+  // ==========================================
+  // External App Integration (EXTERNAL_APP_API_TOKEN) & SQLite Bridge DB
+  // ==========================================
+  let firebaseAppletConfig: { projectId?: string; apiKey?: string; firestoreDatabaseId?: string } = {};
+  try {
+    const cfgPath = path.join(process.cwd(), "firebase-applet-config.json");
+    if (fs.existsSync(cfgPath)) {
+      firebaseAppletConfig = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
+    }
+  } catch (e) {
+    console.warn("[External DB] Falha ao ler firebase-applet-config.json:", e);
+  }
+
+  const dataDir = path.join(process.cwd(), "data");
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  const bridgeDb = new Database(path.join(dataDir, "external_bridge.db"));
+  bridgeDb.pragma("journal_mode = WAL");
+  bridgeDb.exec(`
+    CREATE TABLE IF NOT EXISTS propostas (
+      id TEXT PRIMARY KEY,
+      payload TEXT NOT NULL,
+      origem TEXT,
+      status TEXT,
+      empreendimento TEXT,
+      unidade TEXT,
+      comprador TEXT,
+      valor_total REAL,
+      created_at TEXT,
+      updated_at TEXT,
+      synced_from TEXT DEFAULT 'firestore'
+    );
+    CREATE TABLE IF NOT EXISTS empreendimentos (
+      id TEXT PRIMARY KEY,
+      payload TEXT NOT NULL,
+      nome TEXT,
+      status TEXT,
+      updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS cargos (
+      id TEXT PRIMARY KEY,
+      payload TEXT NOT NULL,
+      nome TEXT,
+      cargo TEXT,
+      email TEXT,
+      updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS configuracoes_parcelas (
+      id TEXT PRIMARY KEY,
+      payload TEXT NOT NULL,
+      descricao TEXT,
+      updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS sync_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      direction TEXT NOT NULL,
+      endpoint TEXT,
+      records_count INTEGER DEFAULT 0,
+      status TEXT,
+      details TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  const getConfiguredExternalAppToken = (): string => {
+    return (
+      process.env.EXTERNAL_APP_API_TOKEN ||
+      process.env.EXTERNAL_API_TOKEN ||
+      ""
+    ).trim();
+  };
+
+  const getConfiguredExternalAppUrl = (): string => {
+    return (
+      process.env.EXTERNAL_APP_API_URL ||
+      process.env.EXTERNAL_APP_DATABASE_URL ||
+      ""
+    ).trim().replace(/\/$/, "");
+  };
+
+  const extractExternalTokenFromReq = (req: express.Request): string => {
+    const authHeader = req.headers?.authorization;
+    if (typeof authHeader === "string" && authHeader.trim().toLowerCase().startsWith("bearer ")) {
+      const token = authHeader.trim().substring(7).trim();
+      if (token) return token;
+    }
+    const headerCandidates = [
+      req.headers?.["x-api-key"],
+      req.headers?.["x-external-app-token"],
+      req.headers?.["x-external-token"],
+      req.headers?.["x-webhook-token"],
+    ];
+    for (const h of headerCandidates) {
+      if (typeof h === "string" && h.trim()) return h.trim();
+    }
+    const queryCandidates = [req.query?.token, req.query?.api_token, req.query?.apiKey];
+    for (const q of queryCandidates) {
+      if (typeof q === "string" && q.trim()) return q.trim();
+    }
+    return "";
+  };
+
+  const timingSafeTokenMatch = (provided: string, expected: string): boolean => {
+    if (!provided || !expected) return false;
+    const hashA = crypto.createHash("sha256").update(provided).digest();
+    const hashB = crypto.createHash("sha256").update(expected).digest();
+    return crypto.timingSafeEqual(hashA, hashB);
+  };
+
+  const requireExternalAppToken = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const expectedToken = getConfiguredExternalAppToken();
+    if (!expectedToken) {
+      return res.status(503).json({
+        success: false,
+        error: "EXTERNAL_APP_API_TOKEN não configurado nas variáveis de ambiente do servidor.",
+        code: "EXTERNAL_TOKEN_NOT_CONFIGURED"
+      });
+    }
+    const providedToken = extractExternalTokenFromReq(req);
+    if (!providedToken || !timingSafeTokenMatch(providedToken, expectedToken)) {
+      return res.status(401).json({
+        success: false,
+        error: "Token de API inválido ou ausente (EXTERNAL_APP_API_TOKEN).",
+        code: "INVALID_EXTERNAL_TOKEN"
+      });
+    }
+    next();
+  };
+
+  const firebaseTokenCache = new Map<string, { uid: string; email: string; expiresAt: number }>();
+
+  const verifyFirebaseClientSession = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const authHeader = req.headers?.authorization;
+    const idToken = typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+      ? authHeader.substring(7).trim()
+      : "";
+    if (!idToken) {
+      return res.status(401).json({ success: false, error: "Sessão Firebase não autenticada." });
+    }
+    const tokenHash = crypto.createHash("sha256").update(idToken).digest("hex");
+    const cached = firebaseTokenCache.get(tokenHash);
+    if (cached && cached.expiresAt > Date.now()) {
+      (req as any).firebaseUser = { uid: cached.uid, email: cached.email };
+      return next();
+    }
+    if (!firebaseAppletConfig.apiKey) {
+      return res.status(500).json({ success: false, error: "Configuração Firebase ausente no servidor." });
+    }
+    try {
+      const lookupRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseAppletConfig.apiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ idToken })
+        }
+      );
+      if (!lookupRes.ok) {
+        return res.status(401).json({ success: false, error: "Token de sessão Firebase inválido ou expirado." });
+      }
+      const lookupData: any = await lookupRes.json();
+      const userObj = lookupData?.users?.[0];
+      if (!userObj?.localId) {
+        return res.status(401).json({ success: false, error: "Usuário Firebase não encontrado." });
+      }
+      firebaseTokenCache.set(tokenHash, {
+        uid: userObj.localId,
+        email: userObj.email || "",
+        expiresAt: Date.now() + 5 * 60 * 1000
+      });
+      (req as any).firebaseUser = { uid: userObj.localId, email: userObj.email || "" };
+      next();
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: "Falha ao verificar sessão Firebase: " + err.message });
+    }
+  };
+
+  const isSafeExternalUrl = (rawUrl: string): boolean => {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "0.0.0.0" ||
+        host === "::1" ||
+        host === "169.254.169.254" ||
+        host.endsWith(".local") ||
+        host.endsWith(".internal") ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+        /^169\.254\./.test(host)
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const normalizeExternalProposal = (rawData: any, detectedOrigem = "PropostasMax", forcedId?: string) => {
+    const property = {
+      empreendimento: rawData.property?.empreendimento || rawData.empreendimento || rawData.empreendimentoNome || "",
+      unidade: String(rawData.property?.unidade || rawData.unidade || rawData.unidadeNumero || ""),
+      torre: rawData.property?.torre || rawData.torre || "",
+      cidade: rawData.property?.cidade || rawData.cidade || "",
+      estado: rawData.property?.estado || rawData.estado || "",
+      endereco: rawData.property?.endereco || rawData.endereco || "",
+    };
+
+    let rawCustomers = rawData.customers || (rawData.customer ? [rawData.customer] : []);
+    if (!Array.isArray(rawCustomers) || rawCustomers.length === 0) {
+      rawCustomers = [{
+        nome: rawData.nome_comprador || rawData.nomeComprador || rawData.comprador || "Comprador a Definir",
+        cpf: rawData.cpf_comprador || rawData.cpfComprador || rawData.cpf || "",
+        telefone: rawData.telefone || "",
+        email: rawData.email || ""
+      }];
+    }
+
+    const customers = rawCustomers.map((c: any) => ({
+      nome: c.nome || c.name || "",
+      cpf: c.cpf || "",
+      telefone: c.telefone || c.phone || "",
+      email: c.email || "",
+      dataNascimento: c.dataNascimento || c.data_nascimento || "",
+      rgNumero: c.rgNumero || c.rg_numero || c.rg || "",
+      rgOrgao: c.rgOrgao || c.rg_orgao || "",
+      rgDataExpedicao: c.rgDataExpedicao || c.rg_data_expedicao || "",
+      estadoCivil: c.estadoCivil || c.estado_civil || "Solteiro(a)",
+      profissao: c.profissao || "",
+      naturalidade: c.naturalidade || "",
+      nacionalidade: c.nacionalidade || "Brasileira",
+      address: c.address || rawData.address || {
+        cep: "",
+        logradouro: "",
+        numero: "",
+        complemento: "",
+        bairro: "",
+        cidade: "",
+        estado: ""
+      }
+    }));
+
+    const salesTeam = {
+      corretor1: rawData.salesTeam?.corretor1 || rawData.sales_team?.corretor1 || rawData.corretor1 || rawData.corretor || "",
+      corretor2: rawData.salesTeam?.corretor2 || rawData.sales_team?.corretor2 || rawData.corretor2 || "",
+      gerente: rawData.salesTeam?.gerente || rawData.sales_team?.gerente || rawData.gerente || "",
+      diretor: rawData.salesTeam?.diretor || rawData.sales_team?.diretor || rawData.diretor || "",
+      coordenador: rawData.salesTeam?.coordenador || rawData.sales_team?.coordenador || rawData.coordenador || ""
+    };
+
+    let rawPayments = rawData.payments || rawData.parcelas || [];
+    if (!Array.isArray(rawPayments)) {
+      rawPayments = [];
+    }
+
+    const payments = rawPayments.map((p: any) => {
+      const quantidade = Number(p.quantidade) || 1;
+      const valorUnitario = Number(p.valorUnitario ?? p.valor_unitario ?? p.valor ?? 0);
+      const valorTotal = Number(p.valorTotal ?? p.valor_total ?? (quantidade * valorUnitario));
+      return {
+        quantidade,
+        tipo: p.tipo || "Mensal",
+        valorUnitario,
+        vencimento: p.vencimento || new Date().toISOString().split("T")[0],
+        valorTotal
+      };
+    });
+
+    const calculatedTotal = payments.reduce((acc: number, p: any) => acc + (p.valorTotal || 0), 0);
+    const valorTotalProposta = Number(rawData.valorTotalProposta ?? rawData.valor_total_proposta ?? rawData.valorVenda ?? calculatedTotal);
+
+    const calculatedEntrada = payments
+      .filter((p: any) => {
+        const t = (p.tipo || "").toLowerCase();
+        return t.includes("ato") || t.includes("sinal") || t.includes("entrada") || t.includes("princípio");
+      })
+      .reduce((acc: number, p: any) => acc + (p.valorTotal || 0), 0);
+
+    const valorEntrada = Number(rawData.valorEntrada ?? rawData.valor_entrada ?? calculatedEntrada);
+
+    const documents = Array.isArray(rawData.documents) ? rawData.documents : [
+      { type: "Documento de Identidade (RG/CNH)", found: !!customers[0]?.rgNumero, description: "Identificação dos proponentes" },
+      { type: "Cadastro de Pessoa Física (CPF)", found: !!customers[0]?.cpf, description: "CPF regularizado" },
+      { type: "Comprovante de Residência", found: !!(customers[0]?.address?.logradouro), description: "Comprovante de domicílio" },
+      { type: "Proposta Comercial Assinada", found: true, description: `Recebida de ${detectedOrigem}` }
+    ];
+
+    const proposalId = forcedId || (rawData.id ? String(rawData.id) : `ext-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`);
+
+    return {
+      ...rawData,
+      id: proposalId,
+      external_id: rawData.external_id || rawData.id || proposalId,
+      property,
+      customers,
+      salesTeam,
+      sales_team: salesTeam,
+      address: customers[0]?.address || { cep: "", logradouro: "", numero: "", complemento: "", bairro: "", cidade: "", estado: "" },
+      payments,
+      valorTotalProposta,
+      valorEntrada,
+      percentualComissao: Number(rawData.percentualComissao ?? 5),
+      proposta_status: rawData.proposta_status || "AGUARDANDO APROVAÇÃO",
+      cvc_status: rawData.cvc_status || "PENDENTE",
+      corretagem_status: rawData.corretagem_status || "PENDENTE",
+      status: rawData.status || "na fila",
+      forma_pagamento_comissao: rawData.forma_pagamento_comissao || "PAGADORIA",
+      tipo_minuta_corretagem: rawData.tipo_minuta_corretagem || "PADRAO",
+      informacoes_adicionais: rawData.informacoes_adicionais || `Proposta recebida via integração com ${detectedOrigem}.`,
+      documents,
+      validations: rawData.validations || {
+        cpfMatch: true,
+        totalValueMatch: payments.length === 0 || Math.abs(valorTotalProposta - calculatedTotal) < 1,
+        message: `Importado com sucesso via integração ${detectedOrigem}`
+      },
+      origem: detectedOrigem,
+      created_at: rawData.created_at || new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+  };
+
+  const upsertProposalToBridgeDb = (proposal: any, syncedFrom: string) => {
+    const nowIso = new Date().toISOString();
+    const comprador = proposal.customers?.[0]?.nome || proposal.customer?.nome || "";
+    const stmt = bridgeDb.prepare(`
+      INSERT INTO propostas (id, payload, origem, status, empreendimento, unidade, comprador, valor_total, created_at, updated_at, synced_from)
+      VALUES (@id, @payload, @origem, @status, @empreendimento, @unidade, @comprador, @valor_total, @created_at, @updated_at, @synced_from)
+      ON CONFLICT(id) DO UPDATE SET
+        payload = excluded.payload,
+        origem = COALESCE(excluded.origem, propostas.origem),
+        status = COALESCE(excluded.status, propostas.status),
+        empreendimento = COALESCE(excluded.empreendimento, propostas.empreendimento),
+        unidade = COALESCE(excluded.unidade, propostas.unidade),
+        comprador = COALESCE(excluded.comprador, propostas.comprador),
+        valor_total = COALESCE(excluded.valor_total, propostas.valor_total),
+        updated_at = excluded.updated_at,
+        synced_from = excluded.synced_from
+    `);
+    stmt.run({
+      id: String(proposal.id),
+      payload: JSON.stringify(proposal),
+      origem: String(proposal.origem || "Sistema"),
+      status: String(proposal.status || proposal.proposta_status || "na fila"),
+      empreendimento: String(proposal.property?.empreendimento || ""),
+      unidade: String(proposal.property?.unidade || ""),
+      comprador: String(comprador),
+      valor_total: Number(proposal.valorTotalProposta) || 0,
+      created_at: String(proposal.created_at || nowIso),
+      updated_at: nowIso,
+      synced_from: syncedFrom
+    });
+  };
+
+  const recentImportedProposals: any[] = [];
+  const recentNotifications: any[] = [];
+  try {
+    const persistedRows = bridgeDb
+      .prepare("SELECT payload FROM propostas WHERE synced_from IN ('webhook', 'external_api', 'external_sync') ORDER BY updated_at DESC LIMIT 50")
+      .all() as Array<{ payload: string }>;
+    for (const row of persistedRows) {
+      try {
+        recentImportedProposals.push(JSON.parse(row.payload));
+      } catch {}
+    }
+  } catch (e) {
+    console.warn("[External DB] Falha ao carregar cache inicial do SQLite:", e);
+  }
+
+  const registeredUserWebhooks = new Map<string, {
+    userId: string;
+    userEmail?: string;
+    userName?: string;
+    webhookUrl: string;
+    webhookActive: boolean;
+    webhookToken?: string;
+    webhookEvents?: string[];
+    lastDispatch?: string;
+    lastStatus?: string;
+  }>();
+
+  app.get("/api/propostas/schema", (req, res) => {
+    res.json({
+      title: "PropostaImobiliariaRJ",
+      description: "Esquema JSON padrão para propostas geradas no Google AI Studio prontas para confecção de contratos e rateio imobiliário",
+      type: "object",
+      properties: {
+        property: {
+          type: "object",
+          description: "Dados do imóvel e empreendimento",
+          properties: {
+            empreendimento: { type: "string", description: "Nome do empreendimento ou condomínio" },
+            unidade: { type: "string", description: "Número da unidade ou apartamento (ex: 302, Bloco A - 405)" },
+            torre: { type: "string", description: "Nome da torre ou bloco (opcional)" },
+            cidade: { type: "string", description: "Cidade do empreendimento" },
+            estado: { type: "string", description: "UF do empreendimento (ex: RJ, SP)" },
+            endereco: { type: "string", description: "Endereço completo do empreendimento" }
+          },
+          required: ["empreendimento", "unidade"]
+        },
+        customers: {
+          type: "array",
+          description: "Lista de proponentes compradores qualificados para o contrato",
+          items: {
+            type: "object",
+            properties: {
+              nome: { type: "string", description: "Nome completo do comprador" },
+              cpf: { type: "string", description: "CPF do comprador (apenas números ou formatado)" },
+              telefone: { type: "string", description: "Telefone de contato ou WhatsApp" },
+              email: { type: "string", description: "E-mail do comprador" },
+              rgNumero: { type: "string", description: "Número do documento de identidade (RG/CNH)" },
+              rgOrgao: { type: "string", description: "Órgão emissor do RG (ex: SSP/RJ, DETRAN/RJ)" },
+              rgDataExpedicao: { type: "string", description: "Data de expedição do RG" },
+              dataNascimento: { type: "string", description: "Data de nascimento" },
+              estadoCivil: { type: "string", description: "Estado civil (Solteiro, Casado, etc.)" },
+              profissao: { type: "string", description: "Profissão do comprador" },
+              naturalidade: { type: "string", description: "Cidade e estado de nascimento" },
+              nacionalidade: { type: "string", description: "Nacionalidade (padrão: Brasileira)" },
+              address: {
+                type: "object",
+                properties: {
+                  cep: { type: "string" },
+                  logradouro: { type: "string" },
+                  numero: { type: "string" },
+                  complemento: { type: "string" },
+                  bairro: { type: "string" },
+                  cidade: { type: "string" },
+                  estado: { type: "string" }
+                }
+              }
+            },
+            required: ["nome", "cpf"]
+          }
+        },
+        salesTeam: {
+          type: "object",
+          description: "Equipe de vendas envolvida na negociação",
+          properties: {
+            corretor1: { type: "string", description: "Nome do Corretor principal" },
+            corretor2: { type: "string", description: "Nome do Corretor co-participante (se houver)" },
+            gerente: { type: "string", description: "Nome do Gerente de vendas" },
+            diretor: { type: "string", description: "Nome do Diretor comercial" },
+            coordenador: { type: "string", description: "Nome do Coordenador" }
+          }
+        },
+        payments: {
+          type: "array",
+          description: "Fluxo de pagamentos da proposta (parcelas brutas)",
+          items: {
+            type: "object",
+            properties: {
+              quantidade: { type: "integer", description: "Quantidade de parcelas deste tipo" },
+              tipo: { type: "string", description: "Tipo da parcela: Ato, Sinal, Mensal, Intermediária, Semestral, Chaves, Financiamento" },
+              valorUnitario: { type: "number", description: "Valor unitário de cada parcela" },
+              vencimento: { type: "string", description: "Data do primeiro vencimento (AAAA-MM-DD)" },
+              valorTotal: { type: "number", description: "Valor total do grupo (quantidade * valorUnitario)" }
+            },
+            required: ["quantidade", "tipo", "valorUnitario", "valorTotal"]
+          }
+        },
+        valorTotalProposta: { type: "number", description: "Valor total da proposta comercial (VGV)" },
+        valorEntrada: { type: "number", description: "Valor total das parcelas de entrada (sinal/ato)" },
+        percentualComissao: { type: "number", description: "Taxa global de comissão em porcentagem (ex: 5.00)" },
+        documents: {
+          type: "array",
+          description: "Relação de documentos verificados nos anexos",
+          items: {
+            type: "object",
+            properties: {
+              type: { type: "string", description: "Tipo de documento (ex: RG, CPF, Certidão de Estado Civil, Comprovante de Residência, Holerite/Renda, Formulário de Proposta)" },
+              found: { type: "boolean", description: "Se o documento foi devidamente anexado/conferido" },
+              description: { type: "string", description: "Observação sobre a documentação" }
+            }
+          }
+        },
+        informacoes_adicionais: { type: "string", description: "Condições especiais, carências ou observações contratuais" }
+      },
+      required: ["property", "customers", "payments"]
+    });
+  });
+
+  app.post("/api/propostas/importar", upload.single("file"), async (req, res) => {
+    try {
+      // Validate token if EXTERNAL_APP_API_TOKEN is configured and caller sends a token header/query
+      const configuredExternalToken = getConfiguredExternalAppToken();
+      const providedToken = extractExternalTokenFromReq(req);
+      if (configuredExternalToken && providedToken) {
+        const matchesExternal = timingSafeTokenMatch(providedToken, configuredExternalToken);
+        const matchesUserWebhook = Array.from(registeredUserWebhooks.values()).some(
+          w => w.webhookToken && timingSafeTokenMatch(providedToken, w.webhookToken)
+        );
+        const matchesLegacySample = providedToken === "propostasmax_token";
+        if (!matchesExternal && !matchesUserWebhook && !matchesLegacySample) {
+          return res.status(401).json({
+            success: false,
+            error: "Token de autenticação inválido (EXTERNAL_APP_API_TOKEN)."
+          });
+        }
+      }
+
+      let rawData: any = null;
+
+      // 1. Check if uploaded as file
+      if (req.file && req.file.buffer) {
+        try {
+          const content = req.file.buffer.toString("utf-8");
+          rawData = JSON.parse(content);
+        } catch (e: any) {
+          return res.status(400).json({ error: "O arquivo enviado não contém um JSON válido: " + e.message });
+        }
+      } else if (req.body) {
+        // 2. Check direct JSON body or wrapped in { proposta: ... }
+        if (typeof req.body === "string") {
+          try {
+            rawData = JSON.parse(req.body);
+          } catch (e: any) {
+            return res.status(400).json({ error: "Formato de JSON inválido no corpo da requisição" });
+          }
+        } else {
+          rawData = req.body.proposta || req.body;
+        }
+      }
+
+      if (!rawData || typeof rawData !== "object") {
+        return res.status(400).json({ error: "Payload da proposta não fornecido ou inválido" });
+      }
+
+      const rawOrigem = rawData.origem || rawData.source || req.headers["x-source"] || req.query.origem;
+      const detectedOrigem = rawOrigem ? String(rawOrigem) : "PropostasMax";
+      const normalizedProposal = normalizeExternalProposal(rawData, detectedOrigem);
+      const { property, customers, salesTeam, payments, valorTotalProposta, valorEntrada, id: proposalId } = normalizedProposal;
+
+      if (!property.empreendimento || !property.unidade) {
+        return res.status(422).json({
+          error: "Dados incompletos: 'property.empreendimento' e 'property.unidade' são campos obrigatórios para gerar o contrato.",
+          received: { property }
+        });
+      }
+
+      // Persistir no SQLite e guardar na fila recente para sincronização instantânea
+      upsertProposalToBridgeDb(normalizedProposal, "webhook");
+      const existingIdx = recentImportedProposals.findIndex(p => p.id === proposalId);
+      if (existingIdx !== -1) recentImportedProposals.splice(existingIdx, 1);
+      recentImportedProposals.unshift(normalizedProposal);
+      if (recentImportedProposals.length > 50) {
+        recentImportedProposals.pop();
+      }
+
+      // Criar evento de notificação em tempo real
+      const newNotification = {
+        id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+        proposalId,
+        origem: detectedOrigem,
+        title: `Nova Proposta Recebida: ${detectedOrigem}`,
+        message: `${property.empreendimento} - Unidade ${property.unidade} | ${customers[0]?.nome || 'Comprador a Definir'}`,
+        empreendimento: property.empreendimento,
+        unidade: property.unidade,
+        comprador: customers[0]?.nome || "A definir",
+        valorTotal: valorTotalProposta,
+        valorEntrada,
+        created_at: new Date().toISOString(),
+        read: false,
+        proposta: normalizedProposal
+      };
+      recentNotifications.unshift(newNotification);
+      if (recentNotifications.length > 50) {
+        recentNotifications.pop();
+      }
+
+      // Notificação automática via Gmail se os tokens estiverem ativos
+      try {
+        const tokens = extractGoogleTokens(req);
+        if (tokens) {
+          const auth = getOAuth2Client(req.headers.host);
+          setCredentialsAndListen(auth, tokens, res);
+          const gmail = google.gmail({ version: "v1", auth });
+          const subject = `[${detectedOrigem}] 🔔 Nova Proposta Recebida: ${property.empreendimento} - Unid. ${property.unidade}`;
+          const bodyText = [
+            `Olá,`,
+            ``,
+            `Uma nova proposta acaba de ser recebida com sucesso do aplicativo ${detectedOrigem}!`,
+            ``,
+            `📌 RESUMO DA PROPOSTA:`,
+            `- Empreendimento: ${property.empreendimento}`,
+            `- Unidade: ${property.unidade} ${property.torre ? `(${property.torre})` : ''}`,
+            `- Comprador Principal: ${customers[0]?.nome || 'Não informado'} (CPF: ${customers[0]?.cpf || 'Não informado'})`,
+            `- Valor Total (VGV): R$ ${valorTotalProposta.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`,
+            `- Sinal/Entrada: R$ ${valorEntrada.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`,
+            `- Quantidade de Parcelas: ${payments.length}`,
+            `- Corretor: ${salesTeam.corretor1 || 'Não informado'}`,
+            `- Gerente: ${salesTeam.gerente || 'Não informado'}`,
+            ``,
+            `Os dados já estão disponíveis no sistema para conferência, cálculo do rateio de comissão e emissão da Minuta de Corretagem e CVC.`,
+            ``,
+            `Atenciosamente,`,
+            `Sistema de Rateio & Contratos Imobiliários RJ`
+          ].join("\n");
+
+          const rawMail = [
+            `To: propostasrej@gmail.com`,
+            `Subject: =?UTF-8?B?${Buffer.from(subject).toString("base64")}?=`,
+            "MIME-Version: 1.0",
+            'Content-Type: text/plain; charset="utf-8"',
+            "Content-Transfer-Encoding: 7bit",
+            "",
+            bodyText
+          ].join("\r\n");
+
+          gmail.users.messages.send({
+            userId: "me",
+            requestBody: {
+              raw: Buffer.from(rawMail).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+            }
+          }).then(() => {
+            console.log(`[Notification Email] E-mail de notificação enviado para propostasrej@gmail.com`);
+          }).catch((mailErr: any) => {
+            console.warn(`[Notification Email] Aviso: Falha ao enviar e-mail via Gmail API (${mailErr.message})`);
+          });
+        }
+      } catch (e: any) {
+        console.warn(`[Notification Email] Exceção ao tentar enviar e-mail:`, e.message);
+      }
+
+      // Disparo assíncrono para os Webhooks configurados nos usuários
+      try {
+        const outboundPayload = {
+          event: "proposta.recebida",
+          timestamp: new Date().toISOString(),
+          origem: detectedOrigem,
+          proposalId,
+          proposta: normalizedProposal,
+          resumo: {
+            empreendimento: property.empreendimento,
+            unidade: property.unidade,
+            torre: property.torre || "",
+            comprador: customers[0]?.nome || "A definir",
+            cpf: customers[0]?.cpf || "",
+            telefone: customers[0]?.telefone || "",
+            email: customers[0]?.email || "",
+            valorTotal: valorTotalProposta,
+            valorEntrada,
+            quantidadeParcelas: payments.length,
+            corretor: salesTeam.corretor1 || "",
+            gerente: salesTeam.gerente || ""
+          }
+        };
+
+        // 1. Destinatários registrados em cache de usuários
+        for (const [uid, userWebhook] of registeredUserWebhooks.entries()) {
+          if (userWebhook.webhookActive && userWebhook.webhookUrl) {
+            const events = userWebhook.webhookEvents || ["proposta.recebida"];
+            if (events.length === 0 || events.includes("proposta.recebida") || events.includes("all")) {
+              const targetUrl = userWebhook.webhookUrl;
+              const targetToken = userWebhook.webhookToken;
+              console.log(`[User Webhook Dispatch] Enviando evento proposta.recebida para usuário ${userWebhook.userName || uid} (${targetUrl})...`);
+              
+              const dispatchController = new AbortController();
+              const timeout = setTimeout(() => dispatchController.abort(), 6000);
+              fetch(targetUrl, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  ...(targetToken ? { "X-Webhook-Token": targetToken, "Authorization": `Bearer ${targetToken}` } : {})
+                },
+                body: JSON.stringify(outboundPayload),
+                signal: dispatchController.signal
+              }).then(async (resp) => {
+                clearTimeout(timeout);
+                userWebhook.lastDispatch = new Date().toISOString();
+                userWebhook.lastStatus = `HTTP ${resp.status} ${resp.statusText}`;
+                console.log(`[User Webhook Dispatch] Sucesso: ${targetUrl} respondeu com HTTP ${resp.status}`);
+              }).catch((dispatchErr) => {
+                clearTimeout(timeout);
+                userWebhook.lastDispatch = new Date().toISOString();
+                userWebhook.lastStatus = `Erro: ${dispatchErr.message}`;
+                console.warn(`[User Webhook Dispatch] Falha ao enviar para ${targetUrl}:`, dispatchErr.message);
+              });
+            }
+          }
+        }
+
+        // 2. Destinatário específico se enviado no header ou query (ex: ?webhookUrl=...)
+        const directWebhookUrl = req.headers["x-webhook-url"] || req.query.webhookUrl || rawData.webhookUrl;
+        if (directWebhookUrl && typeof directWebhookUrl === "string" && directWebhookUrl.startsWith("http")) {
+          const directToken = req.headers["x-webhook-token"] || req.query.webhookToken || rawData.webhookToken;
+          fetch(directWebhookUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(directToken ? { "X-Webhook-Token": String(directToken) } : {})
+            },
+            body: JSON.stringify(outboundPayload)
+          }).catch(err => console.warn(`[Direct Webhook Error]`, err.message));
+        }
+      } catch (webhookDispatchErr: any) {
+        console.warn(`[User Webhook Dispatch Error]`, webhookDispatchErr.message);
+      }
+
+      console.log(`[Google AI Studio / ${detectedOrigem}] Proposta recebida com sucesso: ${property.empreendimento} - Unidade ${property.unidade}`);
+
+      res.status(200).json({
+        success: true,
+        message: `Proposta recebida do ${detectedOrigem} com sucesso e pronta para confecção de contratos!`,
+        id: proposalId,
+        origem: detectedOrigem,
+        notification: newNotification,
+        proposta: normalizedProposal
+      });
+    } catch (err: any) {
+      console.error("[Google AI Studio Import Error]:", err);
+      res.status(500).json({
+        success: false,
+        error: "Erro interno ao processar a importação da proposta",
+        details: err.message
+      });
+    }
+  });
+
+  // ==========================================
+  // Endpoints de Gerenciamento de Webhooks nos Usuários
+  // ==========================================
+
+  // Sincronizar cache de webhooks de usuários ativos do Firestore para o backend
+  app.post("/api/users/webhooks/sync", (req, res) => {
+    try {
+      const { users } = req.body || {};
+      if (Array.isArray(users)) {
+        users.forEach((u: any) => {
+          if (u.id || u.userId) {
+            const uid = u.id || u.userId;
+            registeredUserWebhooks.set(uid, {
+              userId: uid,
+              userEmail: u.email,
+              userName: u.displayName || u.nome || u.email,
+              webhookUrl: u.webhookUrl || "",
+              webhookActive: u.webhookActive !== false && Boolean(u.webhookUrl),
+              webhookToken: u.webhookToken || "",
+              webhookEvents: u.webhookEvents || ["proposta.recebida"],
+              lastDispatch: u.lastWebhookDispatch,
+              lastStatus: u.lastWebhookStatus
+            });
+          }
+        });
+      }
+      res.json({
+        success: true,
+        registeredCount: registeredUserWebhooks.size,
+        message: "Webhooks sincronizados com sucesso no backend!"
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Listar webhooks de usuários registrados no cache
+  app.get("/api/users/webhooks", (req, res) => {
+    const list = Array.from(registeredUserWebhooks.values());
+    res.json({
+      success: true,
+      count: list.length,
+      webhooks: list
+    });
+  });
+
+  // Testar disparo de Webhook em tempo real
+  app.post("/api/webhook/test-dispatch", async (req, res) => {
+    try {
+      const { url, token, event, payload, userName } = req.body || {};
+      if (!url || typeof url !== "string" || !url.startsWith("http")) {
+        return res.status(400).json({
+          success: false,
+          error: "URL inválida. A URL deve começar com http:// ou https://"
+        });
+      }
+
+      const testPayload = payload || {
+        event: event || "proposta.recebida",
+        timestamp: new Date().toISOString(),
+        origem: "PropostasMax / Rateio Imobiliário RJ",
+        message: `Teste de disparo de Webhook para ${userName || 'Usuário'} executado com sucesso!`,
+        dados: {
+          empreendimento: "Residencial Jardins da Barra",
+          unidade: "402",
+          torre: "Torre Sol",
+          comprador: "Carlos Eduardo da Silva",
+          cpf: "123.456.789-00",
+          valorVenda: 600000,
+          valorEntrada: 50000,
+          status: "AGUARDANDO APROVAÇÃO"
+        }
+      };
+
+      const startTime = Date.now();
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 7000);
+
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "Sistema-Rateio-Imobiliario-RJ/1.0",
+          ...(token ? { "X-Webhook-Token": token, "Authorization": `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify(testPayload),
+        signal: controller.signal
+      });
+
+      clearTimeout(timeoutId);
+      const latencyMs = Date.now() - startTime;
+      const responseText = await resp.text();
+      const truncatedBody = responseText.length > 500 ? responseText.substring(0, 500) + "..." : responseText;
+
+      res.json({
+        success: resp.ok,
+        statusCode: resp.status,
+        statusText: resp.statusText,
+        latencyMs,
+        responseBody: truncatedBody,
+        message: resp.ok 
+          ? `Webhook respondeu com sucesso (HTTP ${resp.status} ${resp.statusText}) em ${latencyMs}ms!` 
+          : `O servidor de destino respondeu com erro HTTP ${resp.status} (${resp.statusText}).`
+      });
+    } catch (err: any) {
+      const isTimeout = err.name === "AbortError";
+      res.status(500).json({
+        success: false,
+        error: isTimeout 
+          ? "Tempo limite esgotado (timeout de 7s). O endpoint do webhook demorou para responder ou está inacessível."
+          : `Falha na conexão: ${err.message}`
+      });
+    }
+  });
+
+  // Endpoints de Notificações
+  app.get("/api/notifications", (req, res) => {
+    const unreadCount = recentNotifications.filter(n => !n.read).length;
+    res.json({
+      success: true,
+      unreadCount,
+      notifications: recentNotifications
+    });
+  });
+
+  app.post("/api/notifications/mark-read", (req, res) => {
+    const { id, all } = req.body || {};
+    if (all) {
+      recentNotifications.forEach(n => { n.read = true; });
+    } else if (id) {
+      const item = recentNotifications.find(n => n.id === id);
+      if (item) item.read = true;
+    }
+    res.json({ success: true, unreadCount: recentNotifications.filter(n => !n.read).length });
+  });
+
+  app.post("/api/notifications/test", (req, res) => {
+    const sampleId = `test-${Date.now()}`;
+    const testProp = {
+      empreendimento: "Residencial Jardins da Barra",
+      unidade: "402",
+      torre: "Torre Sol",
+      cidade: "Rio de Janeiro",
+      estado: "RJ",
+      endereco: "Av. das Américas, 4500"
+    };
+    const testCust = [{
+      nome: "Carlos Eduardo da Silva",
+      cpf: "123.456.789-00",
+      telefone: "(21) 98765-4321",
+      email: "carlos.silva@exemplo.com",
+      rgNumero: "12.345.678-9",
+      rgOrgao: "DETRAN/RJ",
+      rgDataExpedicao: "2015-05-12",
+      dataNascimento: "1985-08-20",
+      estadoCivil: "Casado(a)",
+      profissao: "Engenheiro Civil",
+      naturalidade: "Rio de Janeiro - RJ",
+      nacionalidade: "Brasileira",
+      address: {
+        cep: "22640-100",
+        logradouro: "Rua Olegário Maciel",
+        numero: "250",
+        complemento: "Apto 302",
+        bairro: "Barra da Tijuca",
+        cidade: "Rio de Janeiro",
+        estado: "RJ"
+      }
+    }];
+    const testPayments = [
+      { quantidade: 1, tipo: "Ato / Sinal", valorUnitario: 50000, vencimento: "2026-10-05", valorTotal: 50000 },
+      { quantidade: 36, tipo: "Mensal", valorUnitario: 4000, vencimento: "2026-11-05", valorTotal: 144000 },
+      { quantidade: 4, tipo: "Intermediária", valorUnitario: 20000, vencimento: "2027-04-05", valorTotal: 80000 },
+      { quantidade: 1, tipo: "Financiamento", valorUnitario: 326000, vencimento: "2029-10-05", valorTotal: 326000 }
+    ];
+
+    const testProposal = {
+      id: sampleId,
+      property: testProp,
+      customers: testCust,
+      salesTeam: { corretor1: "Roberto Almeida", corretor2: "", gerente: "Marcos Vinicius", diretor: "Juliana Prado", coordenador: "Aline Costa" },
+      sales_team: { corretor1: "Roberto Almeida", corretor2: "", gerente: "Marcos Vinicius", diretor: "Juliana Prado", coordenador: "Aline Costa" },
+      address: testCust[0].address,
+      payments: testPayments,
+      valorTotalProposta: 600000,
+      valorEntrada: 50000,
+      percentualComissao: 5.0,
+      proposta_status: "AGUARDANDO APROVAÇÃO",
+      cvc_status: "PENDENTE",
+      corretagem_status: "PENDENTE",
+      forma_pagamento_comissao: "PAGADORIA",
+      tipo_minuta_corretagem: "PADRAO",
+      informacoes_adicionais: "Proposta de teste recebida do PropostasMax.",
+      documents: [
+        { type: "Documento de Identidade (RG/CNH)", found: true, description: "RG expedido pelo DETRAN/RJ conferido" },
+        { type: "Cadastro de Pessoa Física (CPF)", found: true, description: "CPF regularizado" },
+        { type: "Comprovante de Residência", found: true, description: "Comprovante recente anexado" },
+        { type: "Proposta Comercial", found: true, description: "Emitida pelo PropostasMax" }
+      ],
+      validations: { cpfMatch: true, totalValueMatch: true, message: "Teste gerado com sucesso" },
+      origem: "PropostasMax",
+      created_at: new Date().toISOString()
+    };
+
+    recentImportedProposals.unshift(testProposal);
+
+    const testNotif = {
+      id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      proposalId: sampleId,
+      origem: "PropostasMax",
+      title: "Nova Proposta Recebida: PropostasMax",
+      message: `${testProp.empreendimento} - Unidade ${testProp.unidade} | ${testCust[0].nome}`,
+      empreendimento: testProp.empreendimento,
+      unidade: testProp.unidade,
+      comprador: testCust[0].nome,
+      valorTotal: 600000,
+      valorEntrada: 50000,
+      created_at: new Date().toISOString(),
+      read: false,
+      proposta: testProposal
+    };
+
+    recentNotifications.unshift(testNotif);
+
+    res.json({
+      success: true,
+      message: "Notificação de teste do PropostasMax gerada com sucesso!",
+      notification: testNotif
+    });
+  });
+
+  app.get("/api/propostas/recentes", (req, res) => {
+    res.json({
+      success: true,
+      count: recentImportedProposals.length,
+      propostas: recentImportedProposals
+    });
+  });
+
+  app.delete("/api/propostas/recentes/:id", (req, res) => {
+    const { id } = req.params;
+    const initialLen = recentImportedProposals.length;
+    const idx = recentImportedProposals.findIndex(p => p.id === id);
+    if (idx !== -1) {
+      recentImportedProposals.splice(idx, 1);
+    }
+    try {
+      bridgeDb.prepare("DELETE FROM propostas WHERE id = ? AND synced_from IN ('webhook', 'external_api', 'external_sync')").run(id);
+    } catch {}
+    res.json({
+      success: true,
+      removed: initialLen !== recentImportedProposals.length,
+      count: recentImportedProposals.length
+    });
+  });
+
+  app.post("/api/propostas/recentes/clear", (req, res) => {
+    recentImportedProposals.length = 0;
+    try {
+      bridgeDb.prepare("DELETE FROM propostas WHERE synced_from IN ('webhook', 'external_api', 'external_sync')").run();
+    } catch {}
+    res.json({ success: true, message: "Fila de propostas recentes limpa com sucesso!" });
+  });
+
+  // ==========================================
+  // Inbound External App Database API (/api/external/*)
+  // Protected by EXTERNAL_APP_API_TOKEN
+  // ==========================================
+  app.get("/api/external/health", requireExternalAppToken, (req, res) => {
+    const counts = {
+      propostas: (bridgeDb.prepare("SELECT COUNT(*) as c FROM propostas").get() as any)?.c || 0,
+      empreendimentos: (bridgeDb.prepare("SELECT COUNT(*) as c FROM empreendimentos").get() as any)?.c || 0,
+      cargos: (bridgeDb.prepare("SELECT COUNT(*) as c FROM cargos").get() as any)?.c || 0,
+      configuracoes_parcelas: (bridgeDb.prepare("SELECT COUNT(*) as c FROM configuracoes_parcelas").get() as any)?.c || 0,
+    };
+    res.json({
+      success: true,
+      authenticated: true,
+      database: "external_bridge_sqlite",
+      counts,
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.get("/api/external/database/summary", requireExternalAppToken, (req, res) => {
+    const counts = {
+      propostas: (bridgeDb.prepare("SELECT COUNT(*) as c FROM propostas").get() as any)?.c || 0,
+      empreendimentos: (bridgeDb.prepare("SELECT COUNT(*) as c FROM empreendimentos").get() as any)?.c || 0,
+      cargos: (bridgeDb.prepare("SELECT COUNT(*) as c FROM cargos").get() as any)?.c || 0,
+      configuracoes_parcelas: (bridgeDb.prepare("SELECT COUNT(*) as c FROM configuracoes_parcelas").get() as any)?.c || 0,
+    };
+    res.json({
+      success: true,
+      counts,
+      endpoints: {
+        propostas: "/api/external/propostas",
+        empreendimentos: "/api/external/empreendimentos",
+        cargos: "/api/external/cargos",
+        configuracoesParcelas: "/api/external/configuracoes-parcelas"
+      }
+    });
+  });
+
+  app.get("/api/external/propostas", requireExternalAppToken, (req, res) => {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
+    const offset = Math.max(Number(req.query.offset) || 0, 0);
+    const statusFilter = typeof req.query.status === "string" ? req.query.status.trim().toLowerCase() : "";
+    const empFilter = typeof req.query.empreendimento === "string" ? req.query.empreendimento.trim().toLowerCase() : "";
+    const origemFilter = typeof req.query.origem === "string" ? req.query.origem.trim().toLowerCase() : "";
+    const searchFilter = typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : "";
+
+    const rows = bridgeDb
+      .prepare("SELECT payload, synced_from, updated_at FROM propostas ORDER BY created_at DESC")
+      .all() as Array<{ payload: string; synced_from: string; updated_at: string }>;
+
+    let items = rows.map(r => {
+      try {
+        return { ...JSON.parse(r.payload), _synced_from: r.synced_from, _updated_at: r.updated_at };
+      } catch {
+        return null;
+      }
+    }).filter(Boolean) as any[];
+
+    if (statusFilter) {
+      items = items.filter(p => String(p.status || p.proposta_status || "").toLowerCase().includes(statusFilter));
+    }
+    if (empFilter) {
+      items = items.filter(p => String(p.property?.empreendimento || "").toLowerCase().includes(empFilter));
+    }
+    if (origemFilter) {
+      items = items.filter(p => String(p.origem || "").toLowerCase().includes(origemFilter));
+    }
+    if (searchFilter) {
+      items = items.filter(p =>
+        String(p.property?.empreendimento || "").toLowerCase().includes(searchFilter) ||
+        String(p.property?.unidade || "").toLowerCase().includes(searchFilter) ||
+        String(p.customers?.[0]?.nome || "").toLowerCase().includes(searchFilter) ||
+        String(p.customers?.[0]?.cpf || "").toLowerCase().includes(searchFilter)
+      );
+    }
+
+    const total = items.length;
+    const paginated = items.slice(offset, offset + limit);
+    res.json({ success: true, total, count: paginated.length, limit, offset, propostas: paginated });
+  });
+
+  app.get("/api/external/propostas/:id", requireExternalAppToken, (req, res) => {
+    const row = bridgeDb.prepare("SELECT payload FROM propostas WHERE id = ?").get(req.params.id) as { payload: string } | undefined;
+    if (!row) {
+      return res.status(404).json({ success: false, error: "Proposta não encontrada." });
+    }
+    res.json({ success: true, proposta: JSON.parse(row.payload) });
+  });
+
+  app.post("/api/external/propostas", requireExternalAppToken, (req, res) => {
+    try {
+      const body = req.body || {};
+      const list = Array.isArray(body.propostas)
+        ? body.propostas
+        : Array.isArray(body)
+        ? body
+        : [body.proposta || body];
+
+      const imported: any[] = [];
+      for (const rawItem of list) {
+        if (!rawItem || typeof rawItem !== "object") continue;
+        const origem = String(rawItem.origem || rawItem.source || req.headers["x-source"] || "Aplicativo Externo");
+        const normalized = normalizeExternalProposal(rawItem, origem, rawItem.id ? String(rawItem.id) : undefined);
+        if (!normalized.property.empreendimento || !normalized.property.unidade) continue;
+
+        upsertProposalToBridgeDb(normalized, "external_api");
+        const existingIdx = recentImportedProposals.findIndex(p => p.id === normalized.id);
+        if (existingIdx !== -1) recentImportedProposals.splice(existingIdx, 1);
+        recentImportedProposals.unshift(normalized);
+        if (recentImportedProposals.length > 50) recentImportedProposals.pop();
+
+        const newNotif = {
+          id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+          proposalId: normalized.id,
+          origem,
+          title: `Nova Proposta (${origem})`,
+          message: `${normalized.property.empreendimento} - Unidade ${normalized.property.unidade} | ${normalized.customers?.[0]?.nome || "Comprador a Definir"}`,
+          empreendimento: normalized.property.empreendimento,
+          unidade: normalized.property.unidade,
+          comprador: normalized.customers?.[0]?.nome || "A definir",
+          valorTotal: normalized.valorTotalProposta,
+          valorEntrada: normalized.valorEntrada,
+          created_at: new Date().toISOString(),
+          read: false,
+          proposta: normalized
+        };
+        recentNotifications.unshift(newNotif);
+        if (recentNotifications.length > 50) recentNotifications.pop();
+
+        imported.push(normalized);
+      }
+
+      if (imported.length === 0) {
+        return res.status(422).json({
+          success: false,
+          error: "Nenhuma proposta válida encontrada. Informe ao menos property.empreendimento e property.unidade."
+        });
+      }
+
+      bridgeDb
+        .prepare("INSERT INTO sync_logs (direction, endpoint, records_count, status, details, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run("inbound", "/api/external/propostas", imported.length, "success", "POST", new Date().toISOString());
+
+      res.status(201).json({
+        success: true,
+        importedCount: imported.length,
+        proposta: imported[0],
+        propostas: imported
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  const handleExternalProposalUpdate = (req: express.Request, res: express.Response) => {
+    const existing = bridgeDb.prepare("SELECT payload, synced_from FROM propostas WHERE id = ?").get(req.params.id) as { payload: string; synced_from: string } | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: "Proposta não encontrada." });
+    }
+    const current = JSON.parse(existing.payload);
+    const updated = {
+      ...current,
+      ...(req.body || {}),
+      id: current.id,
+      updated_at: new Date().toISOString()
+    };
+    upsertProposalToBridgeDb(updated, existing.synced_from || "external_api");
+    const qIdx = recentImportedProposals.findIndex(p => p.id === updated.id);
+    if (qIdx !== -1) recentImportedProposals[qIdx] = updated;
+    res.json({ success: true, proposta: updated });
+  };
+
+  app.put("/api/external/propostas/:id", requireExternalAppToken, handleExternalProposalUpdate);
+  app.patch("/api/external/propostas/:id", requireExternalAppToken, handleExternalProposalUpdate);
+
+  app.delete("/api/external/propostas/:id", requireExternalAppToken, (req, res) => {
+    const result = bridgeDb.prepare("DELETE FROM propostas WHERE id = ?").run(req.params.id);
+    const idx = recentImportedProposals.findIndex(p => p.id === req.params.id);
+    if (idx !== -1) recentImportedProposals.splice(idx, 1);
+    res.json({ success: true, deleted: result.changes > 0 });
+  });
+
+  app.get("/api/external/empreendimentos", requireExternalAppToken, (req, res) => {
+    const rows = bridgeDb.prepare("SELECT payload FROM empreendimentos ORDER BY nome ASC").all() as Array<{ payload: string }>;
+    const empreendimentos = rows.map(r => JSON.parse(r.payload));
+    res.json({ success: true, count: empreendimentos.length, empreendimentos });
+  });
+
+  app.post("/api/external/empreendimentos", requireExternalAppToken, (req, res) => {
+    const list = Array.isArray(req.body?.empreendimentos) ? req.body.empreendimentos : [req.body];
+    const nowIso = new Date().toISOString();
+    const stmt = bridgeDb.prepare(`
+      INSERT INTO empreendimentos (id, payload, nome, status, updated_at)
+      VALUES (@id, @payload, @nome, @status, @updated_at)
+      ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, nome = excluded.nome, status = excluded.status, updated_at = excluded.updated_at
+    `);
+    let count = 0;
+    for (const emp of list) {
+      if (!emp || !emp.nome) continue;
+      const id = String(emp.id || `emp-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`);
+      const payload = { ...emp, id, updated_at: nowIso };
+      stmt.run({ id, payload: JSON.stringify(payload), nome: String(emp.nome), status: String(emp.status || "ATIVO"), updated_at: nowIso });
+      count++;
+    }
+    res.json({ success: true, count });
+  });
+
+  app.get("/api/external/cargos", requireExternalAppToken, (req, res) => {
+    const rows = bridgeDb.prepare("SELECT payload FROM cargos ORDER BY nome ASC").all() as Array<{ payload: string }>;
+    const cargos = rows.map(r => JSON.parse(r.payload));
+    res.json({ success: true, count: cargos.length, cargos });
+  });
+
+  app.post("/api/external/cargos", requireExternalAppToken, (req, res) => {
+    const list = Array.isArray(req.body?.cargos) ? req.body.cargos : [req.body];
+    const nowIso = new Date().toISOString();
+    const stmt = bridgeDb.prepare(`
+      INSERT INTO cargos (id, payload, nome, cargo, email, updated_at)
+      VALUES (@id, @payload, @nome, @cargo, @email, @updated_at)
+      ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, nome = excluded.nome, cargo = excluded.cargo, email = excluded.email, updated_at = excluded.updated_at
+    `);
+    let count = 0;
+    for (const c of list) {
+      if (!c || !c.nome) continue;
+      const id = String(c.id || `cargo-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`);
+      const payload = { ...c, id, updated_at: nowIso };
+      stmt.run({ id, payload: JSON.stringify(payload), nome: String(c.nome), cargo: String(c.cargo || ""), email: String(c.email || ""), updated_at: nowIso });
+      count++;
+    }
+    res.json({ success: true, count });
+  });
+
+  app.get("/api/external/configuracoes-parcelas", requireExternalAppToken, (req, res) => {
+    const rows = bridgeDb.prepare("SELECT payload FROM configuracoes_parcelas ORDER BY descricao ASC").all() as Array<{ payload: string }>;
+    const configuracoes = rows.map(r => JSON.parse(r.payload));
+    res.json({ success: true, count: configuracoes.length, configuracoes });
+  });
+
+  // ==========================================
+  // Outbound Server-Side Proxy & Bridge Sync (/api/external-app/*)
+  // Keeps EXTERNAL_APP_API_TOKEN strictly on the server
+  // ==========================================
+  app.get("/api/external-app/status", (req, res) => {
+    const tokenConfigured = Boolean(getConfiguredExternalAppToken());
+    const baseUrl = getConfiguredExternalAppUrl();
+    const counts = {
+      propostas: (bridgeDb.prepare("SELECT COUNT(*) as c FROM propostas").get() as any)?.c || 0,
+      empreendimentos: (bridgeDb.prepare("SELECT COUNT(*) as c FROM empreendimentos").get() as any)?.c || 0,
+      cargos: (bridgeDb.prepare("SELECT COUNT(*) as c FROM cargos").get() as any)?.c || 0,
+      configuracoes_parcelas: (bridgeDb.prepare("SELECT COUNT(*) as c FROM configuracoes_parcelas").get() as any)?.c || 0,
+    };
+    const lastLog = bridgeDb.prepare("SELECT direction, endpoint, records_count, status, created_at FROM sync_logs ORDER BY id DESC LIMIT 1").get();
+    res.json({
+      success: true,
+      tokenConfigured,
+      baseUrlConfigured: Boolean(baseUrl),
+      baseUrl: baseUrl || "",
+      counts,
+      lastSync: lastLog || null
+    });
+  });
+
+  app.post("/api/external-app/bridge-sync", verifyFirebaseClientSession, (req, res) => {
+    try {
+      const { propostas, empreendimentos, cargos, configuracoes_parcelas } = req.body || {};
+      const nowIso = new Date().toISOString();
+
+      const tx = bridgeDb.transaction(() => {
+        if (Array.isArray(propostas)) {
+          for (const p of propostas) {
+            if (p && p.id) upsertProposalToBridgeDb(p, "firestore");
+          }
+        }
+        if (Array.isArray(empreendimentos)) {
+          const empStmt = bridgeDb.prepare(`
+            INSERT INTO empreendimentos (id, payload, nome, status, updated_at)
+            VALUES (@id, @payload, @nome, @status, @updated_at)
+            ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, nome = excluded.nome, status = excluded.status, updated_at = excluded.updated_at
+          `);
+          for (const e of empreendimentos) {
+            if (e && e.id) {
+              empStmt.run({
+                id: String(e.id),
+                payload: JSON.stringify(e),
+                nome: String(e.nome || ""),
+                status: String(e.status || "ATIVO"),
+                updated_at: nowIso
+              });
+            }
+          }
+        }
+        if (Array.isArray(cargos)) {
+          const cargoStmt = bridgeDb.prepare(`
+            INSERT INTO cargos (id, payload, nome, cargo, email, updated_at)
+            VALUES (@id, @payload, @nome, @cargo, @email, @updated_at)
+            ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, nome = excluded.nome, cargo = excluded.cargo, email = excluded.email, updated_at = excluded.updated_at
+          `);
+          for (const c of cargos) {
+            if (c && c.id) {
+              cargoStmt.run({
+                id: String(c.id),
+                payload: JSON.stringify(c),
+                nome: String(c.nome || ""),
+                cargo: String(c.cargo || ""),
+                email: String(c.email || ""),
+                updated_at: nowIso
+              });
+            }
+          }
+        }
+        if (Array.isArray(configuracoes_parcelas)) {
+          const cfgStmt = bridgeDb.prepare(`
+            INSERT INTO configuracoes_parcelas (id, payload, descricao, updated_at)
+            VALUES (@id, @payload, @descricao, @updated_at)
+            ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, descricao = excluded.descricao, updated_at = excluded.updated_at
+          `);
+          for (const cfg of configuracoes_parcelas) {
+            if (cfg && cfg.id) {
+              cfgStmt.run({
+                id: String(cfg.id),
+                payload: JSON.stringify(cfg),
+                descricao: String(cfg.descricao || ""),
+                updated_at: nowIso
+              });
+            }
+          }
+        }
+      });
+
+      tx();
+      res.json({ success: true, syncedAt: nowIso });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post("/api/external-app/sync-from-remote", verifyFirebaseClientSession, async (req, res) => {
+    const token = getConfiguredExternalAppToken();
+    if (!token) {
+      return res.status(400).json({
+        success: false,
+        error: "EXTERNAL_APP_API_TOKEN não está configurado nas variáveis de ambiente do servidor."
+      });
+    }
+
+    const { url, endpoint = "/api/propostas", method = "GET", body, origem = "Aplicativo Externo" } = req.body || {};
+    const baseUrl = getConfiguredExternalAppUrl();
+    const targetUrl = (typeof url === "string" && url.trim())
+      ? url.trim()
+      : (baseUrl ? `${baseUrl}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}` : "");
+
+    if (!targetUrl || !isSafeExternalUrl(targetUrl)) {
+      return res.status(400).json({
+        success: false,
+        error: "URL de destino inválida ou ausente. Configure EXTERNAL_APP_API_URL no ambiente ou informe uma URL HTTPS válida."
+      });
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+      const resp = await fetch(targetUrl, {
+        method: String(method).toUpperCase(),
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "Authorization": `Bearer ${token}`,
+          "X-Api-Key": token,
+          "X-External-App-Token": token,
+          "X-Webhook-Token": token
+        },
+        ...(body && String(method).toUpperCase() !== "GET" ? { body: JSON.stringify(body) } : {}),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+
+      const text = await resp.text();
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        return res.status(resp.ok ? 502 : resp.status).json({
+          success: false,
+          error: `O aplicativo externo retornou resposta não-JSON (HTTP ${resp.status}).`,
+          preview: text.slice(0, 300)
+        });
+      }
+
+      if (!resp.ok) {
+        return res.status(resp.status).json({
+          success: false,
+          error: parsed?.error || parsed?.message || `Erro HTTP ${resp.status} ao consultar aplicativo externo`,
+          details: parsed
+        });
+      }
+
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : (parsed.propostas || parsed.data || parsed.items || parsed.rows || (parsed.property ? [parsed] : []));
+
+      const imported: any[] = [];
+      for (const item of Array.isArray(rawList) ? rawList : []) {
+        if (!item || typeof item !== "object") continue;
+        const normalized = normalizeExternalProposal(item, String(item.origem || origem), item.id ? String(item.id) : undefined);
+        if (!normalized.property.empreendimento || !normalized.property.unidade) continue;
+
+        upsertProposalToBridgeDb(normalized, "external_sync");
+        const existingIdx = recentImportedProposals.findIndex(p => p.id === normalized.id);
+        if (existingIdx !== -1) {
+          recentImportedProposals[existingIdx] = normalized;
+        } else {
+          recentImportedProposals.unshift(normalized);
+        }
+        imported.push(normalized);
+      }
+      if (recentImportedProposals.length > 50) {
+        recentImportedProposals.length = 50;
+      }
+
+      bridgeDb
+        .prepare("INSERT INTO sync_logs (direction, endpoint, records_count, status, details, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run("pull", targetUrl, imported.length, "success", `HTTP ${resp.status}`, new Date().toISOString());
+
+      res.json({
+        success: true,
+        totalFetched: Array.isArray(rawList) ? rawList.length : 0,
+        importedCount: imported.length,
+        propostas: imported,
+        raw: imported.length === 0 ? parsed : undefined
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err.name === "AbortError" ? "Tempo limite esgotado ao conectar ao aplicativo externo." : err.message
+      });
+    }
+  });
+
+  app.post("/api/external-app/push-proposal", verifyFirebaseClientSession, async (req, res) => {
+    const token = getConfiguredExternalAppToken();
+    if (!token) {
+      return res.status(400).json({
+        success: false,
+        error: "EXTERNAL_APP_API_TOKEN não está configurado nas variáveis de ambiente do servidor."
+      });
+    }
+
+    const { url, endpoint = "/api/propostas", method = "POST", proposta } = req.body || {};
+    const baseUrl = getConfiguredExternalAppUrl();
+    const targetUrl = (typeof url === "string" && url.trim())
+      ? url.trim()
+      : (baseUrl ? `${baseUrl}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}` : "");
+
+    if (!targetUrl || !isSafeExternalUrl(targetUrl)) {
+      return res.status(400).json({
+        success: false,
+        error: "URL de destino inválida ou ausente. Configure EXTERNAL_APP_API_URL no ambiente ou informe uma URL HTTPS válida."
+      });
+    }
+    if (!proposta || typeof proposta !== "object") {
+      return res.status(400).json({ success: false, error: "Payload 'proposta' ausente." });
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      const resp = await fetch(targetUrl, {
+        method: String(method).toUpperCase(),
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "Authorization": `Bearer ${token}`,
+          "X-Api-Key": token,
+          "X-External-App-Token": token,
+          "X-Webhook-Token": token
+        },
+        body: JSON.stringify(proposta),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      const text = await resp.text();
+      let parsed: any = text;
+      try { parsed = JSON.parse(text); } catch {}
+
+      bridgeDb
+        .prepare("INSERT INTO sync_logs (direction, endpoint, records_count, status, details, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run("push", targetUrl, 1, resp.ok ? "success" : "error", `HTTP ${resp.status}`, new Date().toISOString());
+
+      res.status(resp.status).json({
+        success: resp.ok,
+        statusCode: resp.status,
+        data: parsed
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
     }
   });
 

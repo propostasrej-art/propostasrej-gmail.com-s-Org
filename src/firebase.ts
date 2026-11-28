@@ -1,12 +1,36 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import { initializeApp, deleteApp } from 'firebase/app';
+import { getAuth, createUserWithEmailAndPassword, updateProfile, signOut } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 // Initialize Firebase SDK
 const app = initializeApp(firebaseConfig);
-export const db = (firebaseConfig as any).firestoreDatabaseId ? getFirestore(app, (firebaseConfig as any).firestoreDatabaseId) : getFirestore(app);
+const databaseId = (firebaseConfig as any).firestoreDatabaseId || 'ai-studio-9085bdb5-e743-4a05-bd49-f7a05c3cd318';
+export const db = getFirestore(app, databaseId);
 export const auth = getAuth(app);
+
+export async function createManagedUserAccount(email: string, password: string, displayName: string) {
+  const secondaryApp = initializeApp(firebaseConfig, `managed-user-creator-${Date.now()}`);
+  const secondaryAuth = getAuth(secondaryApp);
+  try {
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, email.trim(), password);
+    const trimmedName = displayName.trim() || email.trim().split('@')[0];
+    try {
+      await updateProfile(cred.user, { displayName: trimmedName });
+    } catch {
+      // Ignore profile update failures on secondary auth
+    }
+    const created = {
+      uid: cred.user.uid,
+      email: cred.user.email || email.trim(),
+      displayName: trimmedName,
+    };
+    await signOut(secondaryAuth).catch(() => {});
+    return created;
+  } finally {
+    await deleteApp(secondaryApp).catch(() => {});
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',

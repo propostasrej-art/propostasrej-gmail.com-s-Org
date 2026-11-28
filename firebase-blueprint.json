@@ -48,7 +48,43 @@
         "valorEntrada": { "type": "number" },
         "spreadsheet_id": { "type": "string" },
         "drive_link": { "type": "string" },
-        "status": { "type": "string", "enum": ["na fila", "devolvida com pendencia", "contrato enviado"] },
+        "commissioned_parties": {
+          "type": "array",
+          "description": "Lista de participantes comissionados com taxas, proporções e nomes",
+          "items": {
+            "type": "object",
+            "properties": {
+              "role": { "type": "string" },
+              "name": { "type": "string" },
+              "percentage": { "type": "number" },
+              "deduction": { "type": "number" },
+              "hideAndSum": { "type": "boolean" }
+            }
+          }
+        },
+        "commissionedParties": {
+          "type": "array",
+          "description": "Lista de participantes comissionados (alias)",
+          "items": {
+            "type": "object",
+            "properties": {
+              "role": { "type": "string" },
+              "name": { "type": "string" },
+              "percentage": { "type": "number" },
+              "deduction": { "type": "number" },
+              "hideAndSum": { "type": "boolean" }
+            }
+          }
+        },
+        "percentualComissao": {
+          "type": "number",
+          "description": "Taxa percentual global da comissão"
+        },
+        "manual_waterfall": {
+          "type": "object",
+          "description": "Matriz completa e detalhes do rateio em cascata salvo"
+        },
+        "status": { "type": "string", "enum": ["na fila", "devolvida com pendencia", "contrato enviado", "escriturada", "cancelada"] },
         "created_at": { "type": "string", "format": "date-time" },
         "updated_at": { "type": "string", "format": "date-time" },
         "uid": { "type": "string", "description": "ID do usuário que criou a entrada" }
@@ -114,7 +150,16 @@
       "description": "Dados de perfil e permissões do usuário",
       "type": "object",
       "properties": {
-        "role": { "type": "string", "enum": ["admin", "user", "EV"] }
+        "email": { "type": "string", "description": "E-mail do usuário" },
+        "displayName": { "type": "string", "description": "Nome de exibição do usuário" },
+        "corretorName": { "type": "string", "description": "Nome exato do corretor utilizado nas propostas para vinculação das vendas" },
+        "role": { "type": "string", "enum": ["admin", "user", "EV", "corretor"] },
+        "webhookUrl": { "type": "string", "description": "URL externa para envio de webhooks de notificações e propostas" },
+        "webhookActive": { "type": "boolean", "description": "Se o envio de webhooks está ativo para este usuário" },
+        "webhookEvents": { "type": "array", "items": { "type": "string" }, "description": "Eventos a serem enviados para o webhook" },
+        "webhookToken": { "type": "string", "description": "Token de segurança para autenticação do webhook" },
+        "lastWebhookDispatch": { "type": "string", "description": "Timestamp do último disparo de webhook" },
+        "lastWebhookStatus": { "type": "string", "description": "Status HTTP ou mensagem do último disparo" }
       },
       "required": ["role"]
     }
