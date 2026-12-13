@@ -1,0 +1,63 @@
+{
+  "id": "secv-1797124114894-hpzg8",
+  "receivedAt": "2026-12-13T01:08:34.895Z",
+  "proposta": {
+    "property": {
+      "empreendimento": "TEST",
+      "unidade": "101"
+    },
+    "valorTotalProposta": 100000
+  },
+  "ficha": {
+    "customers": [
+      {
+        "nome": "Comprador a Definir",
+        "cpf": "",
+        "telefone": "",
+        "email": "",
+        "dataNascimento": "",
+        "rgNumero": "",
+        "rgOrgao": "",
+        "rgDataExpedicao": "",
+        "estadoCivil": "Solteiro(a)",
+        "profissao": "",
+        "naturalidade": "",
+        "nacionalidade": "Brasileira",
+        "address": {
+          "cep": "",
+          "logradouro": "",
+          "numero": "",
+          "complemento": "",
+          "bairro": "",
+          "cidade": "",
+          "estado": ""
+        }
+      }
+    ],
+    "address": {
+      "cep": "",
+      "logradouro": "",
+      "numero": "",
+      "complemento": "",
+      "bairro": "",
+      "cidade": "",
+      "estado": ""
+    },
+    "property": {
+      "empreendimento": "TEST",
+      "unidade": "101",
+      "torre": "",
+      "cidade": "",
+      "estado": "",
+      "endereco": ""
+    },
+    "salesTeam": {
+      "corretor1": "",
+      "corretor2": "",
+      "gerente": "",
+      "diretor": "",
+      "coordenador": ""
+    }
+  },
+  "documentos": []
+}

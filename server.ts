@@ -4623,9 +4623,19 @@ async function startServer() {
     });
   });
 
-  app.post("/api/proposta-documentos", requireSecvendasOrFirebaseAuth, (req, res) => {
+  const handlePropostaDocumentosIngest = (req: express.Request, res: express.Response) => {
     try {
-      const body = req.body;
+      let body = req.body || {};
+      if ((req as any).file && (req as any).file.buffer) {
+        try {
+          const fileContent = (req as any).file.buffer.toString("utf-8");
+          const parsed = JSON.parse(fileContent);
+          body = typeof parsed === "object" && parsed !== null ? { ...parsed, ...body } : body;
+        } catch (e: any) {
+          return res.status(400).json({ success: false, error: "O arquivo enviado não contém um JSON válido: " + e.message });
+        }
+      }
+
       if (!body || typeof body !== "object") {
         return res.status(400).json({ success: false, error: "Payload JSON inválido." });
       }
@@ -4668,7 +4678,6 @@ async function startServer() {
         if (!path.extname(safeName)) {
           safeName = `${safeName}.${ext}`;
         }
-        // Prefix index to avoid overwriting files with identical names
         const uniqueFileName = `${String(index + 1).padStart(2, "0")}_${safeName}`;
         const destFile = resolveSafeInRecebidos(safeId, "documentos", uniqueFileName);
         if (!destFile) return;
@@ -4756,10 +4765,17 @@ async function startServer() {
         proposta: normalized
       });
     } catch (err: any) {
-      console.error("[Secvendas /api/proposta-documentos Error]:", err);
+      console.error("[Secvendas Ingest Error]:", err);
       return res.status(500).json({ success: false, error: err.message || "Erro ao processar proposta e documentos." });
     }
-  });
+  };
+
+  app.post("/api/proposta-documentos", upload.single("file"), requireSecvendasOrFirebaseAuth, handlePropostaDocumentosIngest);
+  app.post("/api/propostas", upload.single("file"), requireSecvendasOrFirebaseAuth, handlePropostaDocumentosIngest);
+  app.post("/api/propostas/importar", upload.single("file"), requireSecvendasOrFirebaseAuth, handlePropostaDocumentosIngest);
+  app.post("/api/external/propostas", upload.single("file"), requireSecvendasOrFirebaseAuth, handlePropostaDocumentosIngest);
+  app.post("/api/external-app/importar", upload.single("file"), requireSecvendasOrFirebaseAuth, handlePropostaDocumentosIngest);
+  app.post("/api/external-app/propostas", upload.single("file"), requireSecvendasOrFirebaseAuth, handlePropostaDocumentosIngest);
 
   app.get("/api/propostas", requireSecvendasOrFirebaseAuth, (req, res) => {
     try {
