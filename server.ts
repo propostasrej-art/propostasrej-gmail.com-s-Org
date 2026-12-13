@@ -1,4 +1,5 @@
-import "dotenv/config";
+import dotenv from "dotenv";
+dotenv.config({ override: true });
 import express from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
@@ -3055,7 +3056,7 @@ async function startServer() {
     return (
       process.env.EXTERNAL_APP_API_TOKEN ||
       process.env.EXTERNAL_API_TOKEN ||
-      "fc415c1e8a654b17b4d7b80ccf399114"
+      "rj_live_8f3c7a2e9b1d4f6a5c8e2b7d1f9a4e6c"
     ).trim();
   };
 
@@ -3091,9 +3092,14 @@ async function startServer() {
 
   const timingSafeTokenMatch = (provided: string, expected: string): boolean => {
     if (!provided || !expected) return false;
-    const hashA = crypto.createHash("sha256").update(provided).digest();
-    const hashB = crypto.createHash("sha256").update(expected).digest();
-    return crypto.timingSafeEqual(hashA, hashB);
+    try {
+      const bufA = Buffer.from(String(provided));
+      const bufB = Buffer.from(String(expected));
+      if (bufA.length !== bufB.length) return false;
+      return crypto.timingSafeEqual(bufA, bufB);
+    } catch {
+      return false;
+    }
   };
 
   const requireExternalAppToken = (req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -4497,7 +4503,7 @@ async function startServer() {
       process.env.API_KEY ||
       process.env.EXTERNAL_APP_API_TOKEN ||
       process.env.EXTERNAL_API_TOKEN ||
-      "fc415c1e8a654b17b4d7b80ccf399114"
+      "rj_live_8f3c7a2e9b1d4f6a5c8e2b7d1f9a4e6c"
     ).trim();
   };
 
@@ -4508,6 +4514,7 @@ async function startServer() {
   ) => {
     const configuredKey = getConfiguredSecvendasApiKey();
     const providedKey = extractExternalTokenFromReq(req);
+    console.log("[Auth Debug] configuredKey:", JSON.stringify(configuredKey), "providedKey:", JSON.stringify(providedKey));
 
     if (configuredKey && providedKey && timingSafeTokenMatch(providedKey, configuredKey)) {
       return next();
