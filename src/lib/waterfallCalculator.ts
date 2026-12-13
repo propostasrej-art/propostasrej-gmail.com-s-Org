@@ -4,11 +4,15 @@ import { isExcludedFromCommissionBase, resolveInstallmentDeductionLimit } from "
 export interface WaterfallParticipant {
   role: string;
   name: string;
-  percentage: number; // Taxa de Comissão do Cargo sobre o VGV (p_j)
-  taxaPremio?: number; // Taxa Prêmio sobre o VGV (%)
+  percentage: number; // Comissão do Cargo sobre o VGV (%)
+  comissaoTipo?: 'PERCENTUAL' | 'VALOR';
+  comissaoValor?: number;
+  taxaPremio?: number; // Prêmio sobre o VGV (%)
+  premioTipo?: 'PERCENTUAL' | 'VALOR';
+  premioValor?: number;
   percentageOnInstallment?: number; // Percentual sobre a parcela / Coeficiente no fluxo (w_j)
   deduction?: number; // Compatibilidade com campo anterior
-  cap: number; // Teto financeiro nominal individual (T_j = VGV * p_j / quantidade)
+  cap: number; // Teto financeiro nominal individual (T_j)
   received: number; // Recebido acumulado
   balance: number; // Saldo devedor restante (T_j - received)
   hideAndSum?: boolean; // Se deve ocultar o cargo e somar na Imobiliária
@@ -62,7 +66,21 @@ export function calcularRateioCascata(
   percentualComissaoTotal: number,
   fluxoPagamentos: PaymentInstallment[],
   formaPagamento?: string,
-  configParticipantes?: { role: string; name: string; percentage: number; taxaPremio?: number; taxa_premio?: number; deduction?: number; hideAndSum?: boolean; priorityRule?: 'ATO_FULL' | 'ANTECIPADO' | 'ORDINARIO'; tier?: 1 | 2 | 3 }[],
+  configParticipantes?: {
+    role: string;
+    name: string;
+    percentage: number;
+    comissaoTipo?: 'PERCENTUAL' | 'VALOR';
+    comissaoValor?: number;
+    taxaPremio?: number;
+    taxa_premio?: number;
+    premioTipo?: 'PERCENTUAL' | 'VALOR';
+    premioValor?: number;
+    deduction?: number;
+    hideAndSum?: boolean;
+    priorityRule?: 'ATO_FULL' | 'ANTECIPADO' | 'ORDINARIO';
+    tier?: 1 | 2 | 3;
+  }[],
   regrasComissao?: any[]
 ): WaterfallResult {
   // 1. Inicializar e Expandir Participantes (Cargos e nomes individuais)
@@ -76,64 +94,112 @@ export function calcularRateioCascata(
     { role: 'Imobiliária', name: '', percentage: 0.90, taxaPremio: 0, deduction: 0 },
   ];
 
-  // A Taxa da Comissão Global corresponde à soma do Perc VGV com a Taxa Prêmio
-  const sumCargosPercVgv = Number(participantesBase.reduce((acc, p) => acc + (Number(p.percentage) || 0), 0).toFixed(16));
-  const sumCargosTaxaPremio = Number(participantesBase.reduce((acc, p) => acc + (Number((p as any).taxaPremio ?? (p as any).taxa_premio ?? 0) || 0), 0).toFixed(16));
-  const sumCargosPerc = Number((sumCargosPercVgv + sumCargosTaxaPremio).toFixed(16));
-  const effectivePercentualComissao = percentualComissaoTotal > 0 ? percentualComissaoTotal : sumCargosPerc;
-  const comissaoTotal = Number((vendaTotal * (effectivePercentualComissao / 100)).toFixed(2));
+  // Resolver valores e percentuais efetivos de Comissão e Prêmio para cada cargo
+  const resolvedBase = participantesBase.map(p => {
+    const comissaoTipo: 'PERCENTUAL' | 'VALOR' = (p as any).comissaoTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+    const rawComissaoVal = Number((p as any).comissaoValor ?? 0) || 0;
+    const rawPerc = Number(p.percentage) || 0;
+    const comissaoValorTotal = comissaoTipo === 'VALOR'
+      ? rawComissaoVal
+      : (vendaTotal * (rawPerc / 100));
+    const resolvedPerc = comissaoTipo === 'VALOR'
+      ? (vendaTotal > 0 ? Number(((comissaoValorTotal / vendaTotal) * 100).toFixed(16)) : 0)
+      : rawPerc;
 
-  // Se houver diferença entre a soma (Perc VGV + Taxa Prêmio) dos cargos e o percentual efetivo,
+    const premioTipo: 'PERCENTUAL' | 'VALOR' = (p as any).premioTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+    const rawPremioVal = Number((p as any).premioValor ?? 0) || 0;
+    const rawTaxaPremio = Number((p as any).taxaPremio ?? (p as any).taxa_premio ?? 0) || 0;
+    const premioValorTotal = premioTipo === 'VALOR'
+      ? rawPremioVal
+      : (vendaTotal * (rawTaxaPremio / 100));
+    const resolvedPremioPerc = premioTipo === 'VALOR'
+      ? (vendaTotal > 0 ? Number(((premioValorTotal / vendaTotal) * 100).toFixed(16)) : 0)
+      : rawTaxaPremio;
+
+    return {
+      raw: p,
+      comissaoTipo,
+      comissaoValorTotal,
+      resolvedPerc,
+      premioTipo,
+      premioValorTotal,
+      resolvedPremioPerc,
+    };
+  });
+
+  // A Taxa da Comissão Global corresponde à soma da Comissão com o Prêmio
+  const sumCargosPercVgv = Number(resolvedBase.reduce((acc, item) => acc + item.resolvedPerc, 0).toFixed(16));
+  const sumCargosTaxaPremio = Number(resolvedBase.reduce((acc, item) => acc + item.resolvedPremioPerc, 0).toFixed(16));
+  const sumCargosPerc = Number((sumCargosPercVgv + sumCargosTaxaPremio).toFixed(16));
+  const sumExactValues = Number(resolvedBase.reduce((acc, item) => acc + item.comissaoValorTotal + item.premioValorTotal, 0).toFixed(2));
+  const hasAnyValorMode = resolvedBase.some(item => item.comissaoTipo === 'VALOR' || item.premioTipo === 'VALOR');
+
+  const effectivePercentualComissao = percentualComissaoTotal > 0 ? percentualComissaoTotal : sumCargosPerc;
+  const percMatchesCargos = sumCargosPerc > 0 && Math.abs(sumCargosPerc - effectivePercentualComissao) <= 0.0001;
+  const comissaoTotal = (hasAnyValorMode && (percentualComissaoTotal <= 0 || percMatchesCargos))
+    ? sumExactValues
+    : Number((vendaTotal * (effectivePercentualComissao / 100)).toFixed(2));
+
+  // Se houver diferença entre a soma (Comissão + Prêmio) dos cargos e o percentual efetivo,
   // ajustamos a escala para que a soma dos tetos contratuais corresponda exatamente ao resultado da comissão calculada
-  const scaleRatio = (sumCargosPerc > 0 && effectivePercentualComissao > 0 && Math.abs(sumCargosPerc - effectivePercentualComissao) > 0.0000000000000001)
+  const scaleRatio = (sumCargosPerc > 0 && effectivePercentualComissao > 0 && Math.abs(sumCargosPerc - effectivePercentualComissao) > 0.0001)
     ? (effectivePercentualComissao / sumCargosPerc)
     : 1;
 
   const participantes: WaterfallParticipant[] = [];
 
-  participantesBase.forEach(p => {
+  resolvedBase.forEach(item => {
+    const p = item.raw;
     const names = p.name ? p.name.split(',').map(n => n.trim()).filter(Boolean) : [];
     const qty = names.length > 0 ? names.length : 1;
-    
-    const basePercVgv = Number(p.percentage) || 0;
-    const taxaPremio = Number((p as any).taxaPremio ?? (p as any).taxa_premio ?? 0) || 0;
-    const percentageIndividual = Number(((basePercVgv * scaleRatio) / qty).toFixed(16));
-    const taxaPremioIndividual = qty > 0 ? Number(((taxaPremio * scaleRatio) / qty).toFixed(16)) : 0;
+
+    const percentageIndividual = Number(((item.resolvedPerc * scaleRatio) / qty).toFixed(16));
+    const taxaPremioIndividual = qty > 0 ? Number(((item.resolvedPremioPerc * scaleRatio) / qty).toFixed(16)) : 0;
     const totalPercIndividual = percentageIndividual + taxaPremioIndividual;
     const percentageOnInstallmentIndividual = Number(((p.deduction ?? 0) / qty).toFixed(16));
-    const capIndividual = Number((vendaTotal * (totalPercIndividual / 100)).toFixed(2));
+    const capIndividual = (item.comissaoTipo === 'VALOR' || item.premioTipo === 'VALOR')
+      ? Number((((item.comissaoValorTotal + item.premioValorTotal) * scaleRatio) / qty).toFixed(2))
+      : Number((vendaTotal * (totalPercIndividual / 100)).toFixed(2));
     const tier = p.tier || getParticipantTier(p.role);
     const priorityRule = p.priorityRule || (isAtoIntegralException(p.role, p.priorityRule) ? 'ATO_FULL' : 'ORDINARIO');
 
     if (names.length > 0) {
       names.forEach(name => {
         participantes.push({
-          role: p.role,
+          role: p.role || '',
           name: name,
           percentage: percentageIndividual,
+          comissaoTipo: item.comissaoTipo,
+          ...(item.comissaoTipo === 'VALOR' ? { comissaoValor: Number((item.comissaoValorTotal / qty).toFixed(2)) } : {}),
           taxaPremio: taxaPremioIndividual,
+          premioTipo: item.premioTipo,
+          ...(item.premioTipo === 'VALOR' ? { premioValor: Number((item.premioValorTotal / qty).toFixed(2)) } : {}),
           percentageOnInstallment: percentageOnInstallmentIndividual,
           deduction: percentageOnInstallmentIndividual,
           cap: capIndividual,
           received: 0,
           balance: capIndividual,
-          hideAndSum: p.hideAndSum || false,
+          hideAndSum: !!p.hideAndSum,
           priorityRule,
           tier
         });
       });
     } else {
       participantes.push({
-        role: p.role,
+        role: p.role || '',
         name: '',
         percentage: percentageIndividual,
+        comissaoTipo: item.comissaoTipo,
+        ...(item.comissaoTipo === 'VALOR' ? { comissaoValor: Number(item.comissaoValorTotal.toFixed(2)) } : {}),
         taxaPremio: taxaPremioIndividual,
+        premioTipo: item.premioTipo,
+        ...(item.premioTipo === 'VALOR' ? { premioValor: Number(item.premioValorTotal.toFixed(2)) } : {}),
         percentageOnInstallment: p.deduction ?? 0,
         deduction: p.deduction ?? 0,
         cap: capIndividual,
         received: 0,
         balance: capIndividual,
-        hideAndSum: p.hideAndSum || false,
+        hideAndSum: !!p.hideAndSum,
         priorityRule,
         tier
       });
@@ -545,6 +611,14 @@ export function obterRateioConsolidado(waterfall: WaterfallResult | null): Water
   let extraPercentage = 0;
   let extraTaxaPremio = 0;
 
+  const stripUndefinedProps = <T extends Record<string, any>>(obj: T): T => {
+    const clean: any = {};
+    Object.keys(obj).forEach(k => {
+      if (obj[k] !== undefined) clean[k] = obj[k];
+    });
+    return clean;
+  };
+
   waterfall.participantes.forEach((p, idx) => {
     if (imobiliariaIndex !== -1 && idx === imobiliariaIndex) {
       // We will add the accumulated values later
@@ -557,12 +631,12 @@ export function obterRateioConsolidado(waterfall: WaterfallResult | null): Water
       extraPercentage = Number((extraPercentage + (p.percentage || 0)).toFixed(16));
       extraTaxaPremio = Number((extraTaxaPremio + (p.taxaPremio || 0)).toFixed(16));
     } else {
-      novosParticipantes.push({ ...p });
+      novosParticipantes.push(stripUndefinedProps({ ...p }));
     }
   });
 
   // Create consolidated Imobiliária participant
-  const novaImobiliaria: WaterfallParticipant = {
+  const novaImobiliaria: WaterfallParticipant = stripUndefinedProps({
     ...originalImobiliaria,
     cap: Number((originalImobiliaria.cap + extraCap).toFixed(2)),
     received: Number((originalImobiliaria.received + extraReceived).toFixed(2)),
@@ -570,7 +644,7 @@ export function obterRateioConsolidado(waterfall: WaterfallResult | null): Water
     percentage: Number(((originalImobiliaria.percentage || 0) + extraPercentage).toFixed(16)),
     taxaPremio: Number(((originalImobiliaria.taxaPremio || 0) + extraTaxaPremio).toFixed(16)),
     hideAndSum: false
-  };
+  });
 
   // Insert Imobiliária back at its relative index
   if (imobiliariaIndex !== -1) {

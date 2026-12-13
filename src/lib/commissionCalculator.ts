@@ -603,3 +603,111 @@ export function extrairCondicoesPagamentoDoRateio(
   };
 }
 
+/**
+ * Resolve a data de vencimento final de uma série de parcelas da proposta,
+ * priorizando o fluxo expandido/ordenado da simulação e aplicando fallback cronológico exato.
+ */
+export function resolveVencimentoFinalSerie(
+  parcela: {
+    tipo?: string;
+    quantidade?: number;
+    valorUnitario?: number;
+    valorTotal?: number;
+    vencimento?: string;
+    dataPrimeiroVencimento?: string;
+    vencimentoFinal?: string;
+  },
+  seriesIndex: number,
+  fluxo?: Array<any>,
+  typeConfigs?: InstallmentTypeConfig[]
+): string {
+  const firstDue = parcela.dataPrimeiroVencimento || parcela.vencimento || '-';
+  if (parcela.vencimentoFinal && parcela.vencimentoFinal.trim() && parcela.vencimentoFinal.trim() !== '-') {
+    return parcela.vencimentoFinal.trim();
+  }
+
+  const qty = Number(parcela.quantidade || 1);
+  if (qty <= 1) {
+    return firstDue;
+  }
+
+  if (fluxo && fluxo.length > 0) {
+    const hasSeriesIndex = fluxo.some(f => f && (f as any)._seriesIndex !== undefined);
+    if (hasSeriesIndex) {
+      const byIndex = fluxo.filter(f => (f as any)._seriesIndex === seriesIndex);
+      if (byIndex.length > 0) {
+        return byIndex[byIndex.length - 1].vencimento || firstDue;
+      }
+    }
+
+    const tipoNorm = (parcela.tipo || '').trim().toLowerCase();
+    const unitExpected =
+      Number(parcela.valorUnitario || 0) ||
+      (qty > 0 ? Number(parcela.valorTotal || 0) / qty : 0);
+    const byMatch = fluxo.filter(f => {
+      const fTipo = (f?.tipo || '').trim().toLowerCase();
+      const fUnit = Number(f?.valorUnitario || f?.valorTotal || 0);
+      return fTipo === tipoNorm && Math.abs(fUnit - unitExpected) < 0.05;
+    });
+    if (byMatch.length > 0) {
+      return byMatch[byMatch.length - 1].vencimento || firstDue;
+    }
+  }
+
+  if (!firstDue || firstDue === '-') {
+    return '-';
+  }
+
+  const parts = firstDue.split(/[-/]/);
+  let startDate: Date | null = null;
+  if (parts.length === 3) {
+    const p0 = parseInt(parts[0], 10);
+    const p1 = parseInt(parts[1], 10);
+    const p2 = parseInt(parts[2], 10);
+    if (!isNaN(p0) && !isNaN(p1) && !isNaN(p2)) {
+      startDate = parts[0].length === 4
+        ? new Date(p0, p1 - 1, p2, 12, 0, 0)
+        : new Date(p2, p1 - 1, p0, 12, 0, 0);
+    }
+  }
+  if (!startDate || isNaN(startDate.getTime())) {
+    return firstDue;
+  }
+
+  const tipoLower = (parcela.tipo || '').toLowerCase();
+  let monthsIncrease = 1;
+  const configMatch = typeConfigs?.find(cfg =>
+    tipoLower.includes((cfg.descricao || '').toLowerCase())
+  );
+  if (configMatch) {
+    monthsIncrease = configMatch.periodicidade || 1;
+  } else if (tipoLower.includes('anual')) {
+    monthsIncrease = 12;
+  } else if (tipoLower.includes('semestral')) {
+    monthsIncrease = 6;
+  } else if (tipoLower.includes('trimestral') || tipoLower.includes('trimetral')) {
+    monthsIncrease = 3;
+  }
+
+  const originalDay = startDate.getDate();
+  const startMonth = startDate.getMonth();
+  const startYear = startDate.getFullYear();
+  const totalMonths = startMonth + (qty - 1) * monthsIncrease;
+  const targetYear = startYear + Math.floor(totalMonths / 12);
+  const targetMonth = totalMonths % 12;
+  const daysInTargetMonth = new Date(targetYear, targetMonth + 1, 0).getDate();
+  const isLeapYear = (year: number) => (year % 4 === 0 && year % 100 !== 0) || (year % 400 === 0);
+
+  let targetDay = originalDay;
+  if (targetMonth === 1) {
+    targetDay = isLeapYear(targetYear) ? Math.min(originalDay, 29) : Math.min(originalDay, 28);
+  } else {
+    targetDay = Math.min(originalDay, daysInTargetMonth);
+  }
+
+  const targetDate = new Date(targetYear, targetMonth, targetDay, 12, 0, 0);
+  const day = String(targetDate.getDate()).padStart(2, '0');
+  const month = String(targetDate.getMonth() + 1).padStart(2, '0');
+  const year = targetDate.getFullYear();
+  return `${day}/${month}/${year}`;
+}

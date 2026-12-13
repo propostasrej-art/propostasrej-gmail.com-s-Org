@@ -18,6 +18,10 @@ import {
 } from 'docx';
 import { saveAs } from 'file-saver';
 import { ExtractionResult, SavedExtraction } from '../types';
+import {
+  resolveCredenciaisParticipantes,
+  isImobiliariaParticipantRole
+} from './contractParticipants';
 
 export interface WaterfallResult {
   passivoTotal?: number;
@@ -42,11 +46,7 @@ const formatCurrency = (val?: number): string => {
   return val.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 };
 
-const isImobiliariaRole = (role?: string) => {
-  if (!role) return false;
-  const r = role.toLowerCase();
-  return r.includes('imobiliaria') || r.includes('imobiliária') || r.includes('house') || r.includes('r&j') || r.includes('pj');
-};
+const isImobiliariaRole = (role?: string) => isImobiliariaParticipantRole(role);
 
 export interface GenerateDocxOptions {
   data: ExtractionResult | SavedExtraction;
@@ -54,10 +54,11 @@ export interface GenerateDocxOptions {
   cargosList?: any[];
   waterfall?: WaterfallResult | any;
   commissionedParties?: any[];
+  activeResultId?: string;
 }
 
 export async function generateDocxContract(options: GenerateDocxOptions): Promise<void> {
-  const { data, signersList, cargosList = [], waterfall, commissionedParties = [] } = options;
+  const { data, signersList, cargosList = [], waterfall, commissionedParties = [], activeResultId } = options;
 
   if (!data) return;
 
@@ -117,62 +118,19 @@ export async function generateDocxContract(options: GenerateDocxOptions): Promis
   const dataExtenso = new Date().toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
   const localAssinatura = `${empCidade} - ${empEstado}`;
 
-  // Mapear cargos e nomes flegados para ocultar no rateio
-  const rawPartiesForHideCheck = [
-    ...((data as any).commissioned_parties || []),
-    ...((data as any).commissionedParties || []),
-    ...((data as any).manual_waterfall?.participantes || []),
-    ...(waterfall?.participantes || []),
-    ...(commissionedParties || [])
-  ];
-
-  const hiddenRolesSet = new Set<string>();
-  const visibleRolesSet = new Set<string>();
-  const hiddenRoleAndNameSet = new Set<string>();
-
-  rawPartiesForHideCheck.forEach((p: any) => {
-    const rNorm = p.role ? p.role.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-    if (!rNorm) return;
-    if (p.hideAndSum) {
-      hiddenRolesSet.add(rNorm);
-      if (p.name) {
-        p.name.split(',').forEach((n: string) => {
-          const nNorm = n.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-          if (nNorm) hiddenRoleAndNameSet.add(`${rNorm}:::${nNorm}`);
-        });
-      }
-    } else {
-      visibleRolesSet.add(rNorm);
-    }
+  // Resolver Equipe de Vendas e cargos ocultos estritamente a partir de Credenciais dos Participantes na Venda
+  const {
+    authoritativeParties,
+    isPartyHidden,
+    participants: activeParticipantsList
+  } = resolveCredenciaisParticipantes({
+    data,
+    cargosList,
+    liveCommissionedParties: commissionedParties,
+    activeResultId,
+    waterfall,
+    effectiveSigners
   });
-
-  const isPartyHidden = (role?: string, name?: string, partyObj?: any): boolean => {
-    if (partyObj && typeof partyObj.hideAndSum === 'boolean') {
-      return partyObj.hideAndSum;
-    }
-    if (role && isImobiliariaRole(role)) return false;
-    if (name && isImobiliariaRole(name)) return false;
-
-    const roleNorm = role ? role.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-    const nameNorm = name ? name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-
-    if (roleNorm && nameNorm && hiddenRoleAndNameSet.has(`${roleNorm}:::${nameNorm}`)) return true;
-    if (roleNorm && !visibleRolesSet.has(roleNorm)) {
-      if (hiddenRolesSet.has(roleNorm)) return true;
-      for (const hr of hiddenRolesSet) {
-        if (hr === roleNorm) return true;
-        const numRole = roleNorm.match(/\b([0-9]+)\b/)?.[1];
-        const numHr = hr.match(/\b([0-9]+)\b/)?.[1];
-        if (numRole && numHr && numRole !== numHr) {
-          continue;
-        }
-        if (roleNorm.includes(hr) || hr.includes(roleNorm)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
 
   // Calcular comissão total e participantes
   const comissaoTotal = waterfall?.passivoTotal || (data as any).valorTotalComissao || 0;
@@ -180,117 +138,20 @@ export async function generateDocxContract(options: GenerateDocxOptions): Promis
   // 1. Participantes ativos no rateio (Anexo - Tabela de Rateio Geral)
   let activeParticipants: any[] = [];
   if (waterfall && waterfall.participantes && waterfall.participantes.length > 0) {
-    activeParticipants = waterfall.participantes.filter((p: any) => !p.hideAndSum && !isPartyHidden(p.role, p.name, p));
-  } else if (commissionedParties && commissionedParties.length > 0) {
-    activeParticipants = commissionedParties.filter((p: any) => !p.hideAndSum && !isPartyHidden(p.role, p.name, p));
-  } else {
-    activeParticipants = [
-      { name: 'R&J Soluções Imobiliárias', role: 'Imobiliária', teto: comissaoTotal },
-      { name: salesTeam.corretor1 || 'Corretor 1', role: 'Corretor 1', teto: 0 }
-    ];
+    activeParticipants = waterfall.participantes.filter((p: any) =>
+      isImobiliariaRole(p.role) || (!p.hideAndSum && !isPartyHidden(p.role, p.name, p) && Boolean(p.name && !String(p.name).includes('___')))
+    );
+  } else if (authoritativeParties && authoritativeParties.length > 0) {
+    activeParticipants = authoritativeParties.filter((p: any) =>
+      isImobiliariaRole(p.role) || (!p.hideAndSum && !isPartyHidden(p.role, p.name, p) && Boolean(p.name && !String(p.name).includes('___')))
+    );
   }
 
   if (!activeParticipants.some(p => isImobiliariaRole(p.role))) {
     activeParticipants.unshift({
       role: 'Imobiliária',
-      name: 'R&J SOLUÇÕES IMOBILIÁRIAS LTDA',
+      name: 'RODOLFO JERRY IMÓVEIS LTDA',
       teto: 0
-    });
-  }
-
-  // 2. Beneficiários não ocultos para a Tabela do Item 5 (Credenciais dos Participantes)
-  const activeParticipantsList: Array<{
-    nome: string;
-    apelido: string;
-    cpf: string;
-    creci: string;
-    cargo: string;
-  }> = [];
-
-  const effectiveCommissionedParties = [
-    ...((waterfall && waterfall.participantes) || []),
-    ...((data as any).manual_waterfall?.participantes || []),
-    ...((data as any).commissioned_parties || []),
-    ...((data as any).commissionedParties || []),
-    ...(commissionedParties || [])
-  ];
-
-  const activeParties = effectiveCommissionedParties.filter((p: any) => {
-    if (p.hideAndSum) return false;
-    if (isPartyHidden(p.role, p.name, p)) return false;
-    const rLower = (p.role || '').toLowerCase().trim();
-    if (rLower === 'imobiliária' || rLower === 'imobiliaria') return false;
-    return true;
-  });
-
-  activeParties.forEach((p: any) => {
-    let rawName = p.name ? String(p.name).trim() : '';
-    if (!rawName || rawName.includes('___')) {
-      const roleLower = (p.role || '').toLowerCase().trim();
-      if (roleLower.includes('corretor 1') && salesTeam.corretor1) rawName = salesTeam.corretor1;
-      else if (roleLower.includes('corretor 2') && salesTeam.corretor2) rawName = salesTeam.corretor2;
-      else if (roleLower.includes('gerente') && salesTeam.gerente) rawName = salesTeam.gerente;
-      else if (roleLower.includes('diretor') && salesTeam.diretor) rawName = salesTeam.diretor;
-      else if (roleLower.includes('coordenador') && salesTeam.coordenador) rawName = salesTeam.coordenador;
-      else {
-        const matchCargo = cargosList.find((c: any) => (c.cargo || '').toLowerCase().trim() === roleLower);
-        if (matchCargo) rawName = matchCargo.nome;
-        else rawName = p.role || 'Participante';
-      }
-    }
-
-    const names = rawName.split(',');
-    names.forEach((n: string) => {
-      const nameTrimmed = n.trim();
-      if (!nameTrimmed) return;
-
-      const existing = activeParticipantsList.find(ap => ap.nome.toLowerCase().trim() === nameTrimmed.toLowerCase());
-      if (existing) {
-        const currentRoles = existing.cargo.split(',').map((r: string) => r.trim().toLowerCase());
-        if (p.role && !currentRoles.includes(p.role.trim().toLowerCase())) {
-          existing.cargo = `${existing.cargo}, ${p.role.trim()}`;
-        }
-        return;
-      }
-
-      const match = cargosList.find((c: any) => 
-        (c.nome && c.nome.toLowerCase().trim() === nameTrimmed.toLowerCase()) ||
-        (c.apelido && c.apelido.toLowerCase().trim() === nameTrimmed.toLowerCase())
-      ) || cargosList.find((c: any) => 
-        c.nome && c.nome.toLowerCase().trim().startsWith(nameTrimmed.toLowerCase())
-      );
-
-      if (match) {
-        activeParticipantsList.push({
-          nome: match.nome,
-          apelido: match.apelido || nameTrimmed.split(' ')[0],
-          cpf: match.cpf_cnpj || '-',
-          creci: match.creci || '-',
-          cargo: p.role || match.cargo
-        });
-      } else {
-        activeParticipantsList.push({
-          nome: nameTrimmed,
-          apelido: nameTrimmed.split(' ')[0],
-          cpf: '-',
-          creci: '-',
-          cargo: p.role || 'Beneficiário'
-        });
-      }
-    });
-  });
-
-  if (effectiveSigners.length > 0) {
-    effectiveSigners.forEach((sig: any) => {
-      if (!sig.name || sig.name.includes('___')) return;
-      const match = activeParticipantsList.find(ap => 
-        ap.nome.toLowerCase().trim() === sig.name.toLowerCase().trim() ||
-        ap.apelido.toLowerCase().trim() === sig.name.toLowerCase().trim()
-      );
-      if (match) {
-        if (sig.cpf && sig.cpf.trim() && (match.cpf === '-' || !match.cpf)) match.cpf = sig.cpf.trim();
-        if (sig.creci && sig.creci.trim() && (match.creci === '-' || !match.creci)) match.creci = sig.creci.trim();
-      }
     });
   }
 
@@ -594,8 +455,8 @@ export async function generateDocxContract(options: GenerateDocxOptions): Promis
             ]
           }),
 
-          // SEÇÃO 5: EQUIPE DE VENDAS E CREDENCIAIS DOS BENEFICIÁRIOS
-          createSectionHeader('5 - CREDENCIAIS DOS PARTICIPANTES E BENEFICIÁRIOS NA VENDA'),
+          // SEÇÃO 5: EQUIPE DE VENDAS E CREDENCIAIS DOS PARTICIPANTES
+          createSectionHeader('5 - EQUIPE DE VENDAS E CREDENCIAIS DOS PARTICIPANTES'),
           createTeamTable({
             activeParticipantsList,
             tableCellBorder
@@ -630,63 +491,16 @@ export async function generateDocxContract(options: GenerateDocxOptions): Promis
             ]
           }),
 
-          // TABELA DE ASSINATURAS
-          new Table({
-            width: { size: 100, type: WidthType.PERCENTAGE },
-            rows: [
-              new TableRow({
-                children: [
-                  new TableCell({
-                    width: { size: 50, type: WidthType.PERCENTAGE },
-                    borders: tableCellBorder,
-                    margins: { top: 120, bottom: 120, left: 120, right: 120 },
-                    children: [
-                      new Paragraph({ children: [new TextRun({ text: 'CONTRATANTE / COMPRADOR 1', bold: true, size: 16 })] }),
-                      new Paragraph({ spacing: { before: 160 }, children: [new TextRun({ text: `Nome: ${firstCustomer.nome || '________________________'}`, size: 16 })] }),
-                      new Paragraph({ children: [new TextRun({ text: `CPF: ${firstCustomer.cpf || '__________________'}`, size: 16 })] }),
-                      new Paragraph({ spacing: { before: 80 }, children: [new TextRun({ text: '[Assinatura Eletrônica Pendente / Assinafy]', size: 14, color: '64748B', italics: true })] })
-                    ]
-                  }),
-                  new TableCell({
-                    width: { size: 50, type: WidthType.PERCENTAGE },
-                    borders: tableCellBorder,
-                    margins: { top: 120, bottom: 120, left: 120, right: 120 },
-                    children: [
-                      new Paragraph({ children: [new TextRun({ text: 'IMOBILIÁRIA / INTERMEDIADORA', bold: true, size: 16 })] }),
-                      new Paragraph({ spacing: { before: 160 }, children: [new TextRun({ text: 'R&J SOLUÇÕES IMOBILIÁRIAS LTDA.', size: 16, bold: true })] }),
-                      new Paragraph({ children: [new TextRun({ text: 'CNPJ/CRECI: Responsável Técnico', size: 16 })] }),
-                      new Paragraph({ spacing: { before: 80 }, children: [new TextRun({ text: '[Assinatura Eletrônica Pendente / Assinafy]', size: 14, color: '64748B', italics: true })] })
-                    ]
-                  })
-                ]
-              }),
-              new TableRow({
-                children: [
-                  new TableCell({
-                    width: { size: 50, type: WidthType.PERCENTAGE },
-                    borders: tableCellBorder,
-                    margins: { top: 120, bottom: 120, left: 120, right: 120 },
-                    children: [
-                      new Paragraph({ children: [new TextRun({ text: 'TESTEMUNHA 1 (INSTRUMENTÁRIA)', bold: true, size: 16 })] }),
-                      new Paragraph({ spacing: { before: 160 }, children: [new TextRun({ text: `Nome: ${w1Name}`, size: 16, bold: true })] }),
-                      new Paragraph({ children: [new TextRun({ text: w1Cpf, size: 16 })] }),
-                      new Paragraph({ spacing: { before: 80 }, children: [new TextRun({ text: '[Assinatura Eletrônica Pendente / Assinafy]', size: 14, color: '64748B', italics: true })] })
-                    ]
-                  }),
-                  new TableCell({
-                    width: { size: 50, type: WidthType.PERCENTAGE },
-                    borders: tableCellBorder,
-                    margins: { top: 120, bottom: 120, left: 120, right: 120 },
-                    children: [
-                      new Paragraph({ children: [new TextRun({ text: 'TESTEMUNHA 2 (INSTRUMENTÁRIA)', bold: true, size: 16 })] }),
-                      new Paragraph({ spacing: { before: 160 }, children: [new TextRun({ text: `Nome: ${w2Name}`, size: 16 })] }),
-                      new Paragraph({ children: [new TextRun({ text: w2Cpf, size: 16 })] }),
-                      new Paragraph({ spacing: { before: 80 }, children: [new TextRun({ text: '[Assinatura Eletrônica Pendente / Assinafy]', size: 14, color: '64748B', italics: true })] })
-                    ]
-                  })
-                ]
-              })
-            ]
+          // TABELA DE ASSINATURAS (COMPRADORES, IMOBILIÁRIA, EQUIPE DE VENDAS E TESTEMUNHAS)
+          createSignatureTable({
+            firstCustomer,
+            secondCustomer,
+            activeParticipantsList,
+            w1Name,
+            w1Cpf,
+            w2Name,
+            w2Cpf,
+            tableCellBorder
           }),
 
           // --- PAGE BREAK PARA O ANEXO - TABELA DE RATEIO GERAL ---
@@ -826,6 +640,154 @@ function createTeamTable(params: {
   return new Table({
     width: { size: 100, type: WidthType.PERCENTAGE },
     rows: [headerRow, ...dataRows]
+  });
+}
+
+function createSignatureCell(params: {
+  title: string;
+  lines: string[];
+  tableCellBorder: any;
+}): TableCell {
+  const { title, lines, tableCellBorder } = params;
+  return new TableCell({
+    width: { size: 50, type: WidthType.PERCENTAGE },
+    borders: tableCellBorder,
+    margins: { top: 120, bottom: 120, left: 120, right: 120 },
+    children: [
+      new Paragraph({ children: [new TextRun({ text: title, bold: true, size: 16 })] }),
+      ...lines.map((line, idx) =>
+        new Paragraph({
+          spacing: idx === 0 ? { before: 140 } : undefined,
+          children: [new TextRun({ text: line, size: 15, bold: idx === 0 })]
+        })
+      ),
+      new Paragraph({
+        spacing: { before: 80 },
+        children: [new TextRun({ text: '[Assinatura Eletrônica Pendente / Assinafy]', size: 14, color: '64748B', italics: true })]
+      })
+    ]
+  });
+}
+
+function createSignatureTable(params: {
+  firstCustomer: any;
+  secondCustomer: any;
+  activeParticipantsList: Array<{
+    nome: string;
+    apelido: string;
+    cpf: string;
+    creci: string;
+    cargo: string;
+  }>;
+  w1Name: string;
+  w1Cpf: string;
+  w2Name: string;
+  w2Cpf: string;
+  tableCellBorder: any;
+}): Table {
+  const {
+    firstCustomer,
+    secondCustomer,
+    activeParticipantsList,
+    w1Name,
+    w1Cpf,
+    w2Name,
+    w2Cpf,
+    tableCellBorder
+  } = params;
+
+  const cells: TableCell[] = [];
+
+  cells.push(
+    createSignatureCell({
+      title: 'CONTRATANTE / COMPRADOR 1',
+      lines: [
+        `Nome: ${firstCustomer.nome || '________________________'}`,
+        `CPF: ${firstCustomer.cpf || '__________________'}`
+      ],
+      tableCellBorder
+    })
+  );
+
+  if (secondCustomer) {
+    cells.push(
+      createSignatureCell({
+        title: '2.º TITULAR / CÔNJUGE',
+        lines: [
+          `Nome: ${secondCustomer.nome || '________________________'}`,
+          `CPF: ${secondCustomer.cpf || '__________________'}`
+        ],
+        tableCellBorder
+      })
+    );
+  }
+
+  cells.push(
+    createSignatureCell({
+      title: 'IMOBILIÁRIA / INTERMEDIADORA',
+      lines: [
+        'RODOLFO JERRY IMÓVEIS LTDA',
+        'CNPJ: 29.881.101/0001-09 | CRECI: 31.834-J'
+      ],
+      tableCellBorder
+    })
+  );
+
+  activeParticipantsList.forEach((m) => {
+    if (isImobiliariaRole(m.cargo) || m.nome.toLowerCase().includes('rodolfo jerry')) return;
+    const docParts = [
+      m.cpf && m.cpf !== '-' ? `CPF/CNPJ: ${m.cpf}` : '',
+      m.creci && m.creci !== '-' ? `CRECI: ${m.creci}` : ''
+    ].filter(Boolean);
+    cells.push(
+      createSignatureCell({
+        title: (m.cargo || 'EQUIPE DE VENDAS').toUpperCase(),
+        lines: [
+          `Nome: ${m.nome}`,
+          docParts.length > 0 ? docParts.join(' | ') : 'Corretor / Participante Associado'
+        ],
+        tableCellBorder
+      })
+    );
+  });
+
+  cells.push(
+    createSignatureCell({
+      title: 'TESTEMUNHA 1 (INSTRUMENTÁRIA)',
+      lines: [`Nome: ${w1Name}`, w1Cpf],
+      tableCellBorder
+    })
+  );
+
+  cells.push(
+    createSignatureCell({
+      title: 'TESTEMUNHA 2 (INSTRUMENTÁRIA)',
+      lines: [`Nome: ${w2Name}`, w2Cpf],
+      tableCellBorder
+    })
+  );
+
+  const rows: TableRow[] = [];
+  for (let i = 0; i < cells.length; i += 2) {
+    const leftCell = cells[i];
+    const rightCell =
+      cells[i + 1] ||
+      new TableCell({
+        width: { size: 50, type: WidthType.PERCENTAGE },
+        borders: {
+          top: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+          bottom: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+          left: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+          right: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' }
+        },
+        children: [new Paragraph({ children: [] })]
+      });
+    rows.push(new TableRow({ children: [leftCell, rightCell] }));
+  }
+
+  return new Table({
+    width: { size: 100, type: WidthType.PERCENTAGE },
+    rows
   });
 }
 

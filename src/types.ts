@@ -172,7 +172,11 @@ export interface CargoCadastro {
 export interface ModeloRateioCargo {
   cargo: string;
   taxa_comissao: number;
+  comissao_tipo?: 'PERCENTUAL' | 'VALOR';
+  valor_comissao?: number;
   taxa_premio?: number;
+  premio_tipo?: 'PERCENTUAL' | 'VALOR';
+  valor_premio?: number;
   nome?: string;
 }
 
@@ -180,7 +184,11 @@ export interface CommissionedParty {
   role: string;
   name: string;
   percentage: number;
+  comissaoTipo?: 'PERCENTUAL' | 'VALOR';
+  comissaoValor?: number;
   taxaPremio?: number;
+  premioTipo?: 'PERCENTUAL' | 'VALOR';
+  premioValor?: number;
   deduction?: number;
   hideAndSum?: boolean;
 }

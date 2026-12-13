@@ -65,20 +65,20 @@ service cloud.firestore {
       return isSignedIn() && (
         request.auth.token.email == "propostasrej@gmail.com" ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'Admin', 'ADMIN'])
       );
     }
     
     function isEV() {
       return isSignedIn() && 
         exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'EV';
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['EV', 'ev', 'Ev'];
     }
 
     function isCorretor() {
       return isSignedIn() &&
         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'corretor';
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['corretor', 'Corretor', 'CORRETOR'];
     }
 
     function isValidId(id) {

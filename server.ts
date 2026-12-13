@@ -221,7 +221,7 @@ const clearGoogleTokensCookie = (res?: any) => {
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
@@ -3055,7 +3055,7 @@ async function startServer() {
     return (
       process.env.EXTERNAL_APP_API_TOKEN ||
       process.env.EXTERNAL_API_TOKEN ||
-      ""
+      "fc415c1e8a654b17b4d7b80ccf399114"
     ).trim();
   };
 
@@ -4473,8 +4473,665 @@ async function startServer() {
     }
   });
 
+  // ==========================================
+  // API de Integração — Secvendas ReJ (Proposta Comercial e Documentos)
+  // Compatível com POST /api/proposta-documentos, GET /api/propostas,
+  // GET /api/propostas/:id e proxy seguro /api/secvendas/*
+  // ==========================================
+  const recebidosBaseDir = path.resolve(process.cwd(), "recebidos");
+  if (!fs.existsSync(recebidosBaseDir)) {
+    fs.mkdirSync(recebidosBaseDir, { recursive: true });
+  }
+
+  const getConfiguredSecvendasUrl = (): string => {
+    return (
+      process.env.SECVENDAS_API_URL ||
+      process.env.EXTERNAL_APP_API_URL ||
+      ""
+    ).trim().replace(/\/$/, "");
+  };
+
+  const getConfiguredSecvendasApiKey = (): string => {
+    return (
+      process.env.SECVENDAS_API_KEY ||
+      process.env.API_KEY ||
+      process.env.EXTERNAL_APP_API_TOKEN ||
+      process.env.EXTERNAL_API_TOKEN ||
+      "fc415c1e8a654b17b4d7b80ccf399114"
+    ).trim();
+  };
+
+  const requireSecvendasOrFirebaseAuth = async (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    const configuredKey = getConfiguredSecvendasApiKey();
+    const providedKey = extractExternalTokenFromReq(req);
+
+    if (configuredKey && providedKey && timingSafeTokenMatch(providedKey, configuredKey)) {
+      return next();
+    }
+
+    const authHeader = req.headers?.authorization;
+    const hasBearer = typeof authHeader === "string" && authHeader.trim().toLowerCase().startsWith("bearer ");
+    if (hasBearer) {
+      const bearerToken = authHeader.trim().substring(7).trim();
+      if (configuredKey && timingSafeTokenMatch(bearerToken, configuredKey)) {
+        return next();
+      }
+      // Also allow authenticated Firebase client session from this portal
+      if (firebaseAppletConfig.apiKey && bearerToken.split(".").length === 3) {
+        return verifyFirebaseClientSession(req, res, next);
+      }
+    }
+
+    if (!configuredKey) {
+      return res.status(503).json({
+        success: false,
+        error: "API_KEY / SECVENDAS_API_KEY não configurada no servidor.",
+        code: "API_KEY_NOT_CONFIGURED"
+      });
+    }
+
+    return res.status(401).json({
+      success: false,
+      error: "Não autorizado. Envie X-API-Key ou Authorization: Bearer válido.",
+      code: "UNAUTHORIZED"
+    });
+  };
+
+  const sanitizeSecvendasId = (raw: string): string => {
+    return String(raw || "")
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 80);
+  };
+
+  const sanitizeSecvendasFilename = (raw: string, fallback = "documento.bin"): string => {
+    const base = path.basename(String(raw || fallback)).replace(/[^a-zA-Z0-9._-]/g, "_");
+    return base && base !== "." && base !== ".." ? base.slice(0, 120) : fallback;
+  };
+
+  const resolveSafeInRecebidos = (...segments: string[]): string | null => {
+    const target = path.resolve(recebidosBaseDir, ...segments);
+    if (!target.startsWith(recebidosBaseDir + path.sep)) {
+      return null;
+    }
+    return target;
+  };
+
+  const inferExtensionFromMime = (mime: string): string => {
+    const m = (mime || "").toLowerCase();
+    if (m.includes("pdf")) return "pdf";
+    if (m.includes("png")) return "png";
+    if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
+    if (m.includes("webp")) return "webp";
+    if (m.includes("gif")) return "gif";
+    if (m.includes("plain")) return "txt";
+    return "bin";
+  };
+
+  const parseBase64DataUrl = (dataUrl: string, fallbackMime = "application/octet-stream") => {
+    const trimmed = String(dataUrl || "").trim();
+    const match = /^data:([^;]+);base64,([\s\S]+)$/i.exec(trimmed);
+    if (match) {
+      return {
+        mimeType: match[1].trim() || fallbackMime,
+        buffer: Buffer.from(match[2].replace(/\s+/g, ""), "base64")
+      };
+    }
+    return {
+      mimeType: fallbackMime,
+      buffer: Buffer.from(trimmed.replace(/\s+/g, ""), "base64")
+    };
+  };
+
+  const mergeSecvendasPayload = (body: any, forcedId?: string) => {
+    const propostaObj = (body?.proposta && typeof body.proposta === "object") ? body.proposta : (body || {});
+    const fichaObj = (body?.ficha && typeof body.ficha === "object") ? body.ficha : {};
+    const mergedRaw: any = {
+      ...fichaObj,
+      ...propostaObj,
+      property: {
+        ...(fichaObj.property || {}),
+        ...(propostaObj.property || {}),
+      },
+      salesTeam: {
+        ...(fichaObj.salesTeam || fichaObj.sales_team || {}),
+        ...(propostaObj.salesTeam || propostaObj.sales_team || {}),
+      },
+      customers: (propostaObj.customers && propostaObj.customers.length > 0)
+        ? propostaObj.customers
+        : (fichaObj.customers && fichaObj.customers.length > 0
+            ? fichaObj.customers
+            : (fichaObj.customer ? [fichaObj.customer] : propostaObj.customers)),
+      address: propostaObj.address || fichaObj.address,
+      informacoes_adicionais: propostaObj.informacoes_adicionais || fichaObj.informacoes_adicionais || body?.observacoes,
+      origem: body?.origem || propostaObj.origem || "Secvendas ReJ"
+    };
+    return normalizeExternalProposal(mergedRaw, String(mergedRaw.origem || "Secvendas ReJ"), forcedId);
+  };
+
   app.get("/api/health", (req, res) => {
-    res.json({ status: "ok" });
+    res.json({
+      status: "ok",
+      ok: true,
+      service: "secvendas-rej-integracao",
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.post("/api/proposta-documentos", requireSecvendasOrFirebaseAuth, (req, res) => {
+    try {
+      const body = req.body;
+      if (!body || typeof body !== "object") {
+        return res.status(400).json({ success: false, error: "Payload JSON inválido." });
+      }
+
+      const rawId = body.id || body.proposta?.id || `secv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const safeId = sanitizeSecvendasId(String(rawId)) || `secv-${Date.now()}`;
+      const proposalDir = resolveSafeInRecebidos(safeId);
+      const docsDir = resolveSafeInRecebidos(safeId, "documentos");
+      if (!proposalDir || !docsDir) {
+        return res.status(400).json({ success: false, error: "Identificador de proposta inválido." });
+      }
+
+      fs.mkdirSync(docsDir, { recursive: true });
+
+      const rawDocs = Array.isArray(body.documentos)
+        ? body.documentos
+        : (Array.isArray(body.documents) ? body.documents : []);
+
+      const savedDocsMeta: Array<{
+        id: string;
+        nome: string;
+        tipo: string;
+        mimeType: string;
+        tamanho: number;
+        arquivo: string;
+      }> = [];
+
+      rawDocs.forEach((docItem: any, index: number) => {
+        if (!docItem || typeof docItem !== "object") return;
+        const dataUrlStr = String(docItem.dataUrl || docItem.base64 || "");
+        if (!dataUrlStr) return;
+
+        const parsedFile = parseBase64DataUrl(
+          dataUrlStr,
+          String(docItem.mimeType || docItem.contentType || "application/octet-stream")
+        );
+        const ext = inferExtensionFromMime(parsedFile.mimeType);
+        const rawName = docItem.nome || docItem.name || docItem.filename || `documento_${index + 1}.${ext}`;
+        let safeName = sanitizeSecvendasFilename(rawName, `documento_${index + 1}.${ext}`);
+        if (!path.extname(safeName)) {
+          safeName = `${safeName}.${ext}`;
+        }
+        // Prefix index to avoid overwriting files with identical names
+        const uniqueFileName = `${String(index + 1).padStart(2, "0")}_${safeName}`;
+        const destFile = resolveSafeInRecebidos(safeId, "documentos", uniqueFileName);
+        if (!destFile) return;
+
+        fs.writeFileSync(destFile, parsedFile.buffer);
+        savedDocsMeta.push({
+          id: String(docItem.id || `doc-${index + 1}`),
+          nome: safeName,
+          tipo: String(docItem.tipo || docItem.type || "Documento Anexo"),
+          mimeType: parsedFile.mimeType,
+          tamanho: parsedFile.buffer.length,
+          arquivo: uniqueFileName
+        });
+      });
+
+      const normalized = mergeSecvendasPayload(body, safeId);
+      if (savedDocsMeta.length > 0) {
+        const mergedChecklist = Array.isArray(normalized.documents) ? [...normalized.documents] : [];
+        savedDocsMeta.forEach(dm => {
+          const exists = mergedChecklist.some(d =>
+            String(d.type || "").toLowerCase().trim() === dm.tipo.toLowerCase().trim()
+          );
+          if (!exists) {
+            mergedChecklist.push({
+              type: dm.tipo,
+              found: true,
+              description: `${dm.nome} (${Math.max(1, Math.round(dm.tamanho / 1024))} KB)`
+            });
+          }
+        });
+        normalized.documents = mergedChecklist;
+        normalized.secvendas_documentos = savedDocsMeta;
+      }
+
+      const receivedAt = new Date().toISOString();
+      const storedRecord = {
+        id: safeId,
+        receivedAt,
+        proposta: body.proposta || normalized,
+        ficha: body.ficha || {
+          customers: normalized.customers,
+          address: normalized.address,
+          property: normalized.property,
+          salesTeam: normalized.salesTeam
+        },
+        documentos: savedDocsMeta
+      };
+
+      const propostaJsonPath = resolveSafeInRecebidos(safeId, "proposta.json");
+      if (!propostaJsonPath) {
+        return res.status(400).json({ success: false, error: "Caminho de armazenamento inválido." });
+      }
+      fs.writeFileSync(propostaJsonPath, JSON.stringify(storedRecord, null, 2), "utf-8");
+
+      upsertProposalToBridgeDb(normalized, "external_api");
+      const existingIdx = recentImportedProposals.findIndex(p => p.id === safeId);
+      if (existingIdx !== -1) recentImportedProposals.splice(existingIdx, 1);
+      recentImportedProposals.unshift(normalized);
+      if (recentImportedProposals.length > 50) recentImportedProposals.length = 50;
+
+      const newNotification = {
+        id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        proposalId: safeId,
+        origem: normalized.origem || "Secvendas ReJ",
+        title: `Nova Proposta + Documentos: ${normalized.origem || "Secvendas ReJ"}`,
+        message: `${normalized.property?.empreendimento || "Empreendimento"} - Unid. ${normalized.property?.unidade || "S/N"} (${savedDocsMeta.length} doc(s))`,
+        empreendimento: normalized.property?.empreendimento || "",
+        unidade: normalized.property?.unidade || "",
+        comprador: normalized.customers?.[0]?.nome || "A definir",
+        valorTotal: normalized.valorTotalProposta || 0,
+        valorEntrada: normalized.valorEntrada || 0,
+        created_at: receivedAt,
+        read: false,
+        proposta: normalized
+      };
+      recentNotifications.unshift(newNotification);
+      if (recentNotifications.length > 50) recentNotifications.length = 50;
+
+      return res.status(201).json({
+        success: true,
+        id: safeId,
+        receivedAt,
+        documentosCount: savedDocsMeta.length,
+        documentos: savedDocsMeta,
+        proposta: normalized
+      });
+    } catch (err: any) {
+      console.error("[Secvendas /api/proposta-documentos Error]:", err);
+      return res.status(500).json({ success: false, error: err.message || "Erro ao processar proposta e documentos." });
+    }
+  });
+
+  app.get("/api/propostas", requireSecvendasOrFirebaseAuth, (req, res) => {
+    try {
+      const itemsById = new Map<string, any>();
+
+      // 1. Ler pastas recebidas em disco (recebidos/<id>/proposta.json)
+      if (fs.existsSync(recebidosBaseDir)) {
+        const entries = fs.readdirSync(recebidosBaseDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const safeId = sanitizeSecvendasId(entry.name);
+          if (!safeId) continue;
+          const jsonPath = resolveSafeInRecebidos(safeId, "proposta.json");
+          if (!jsonPath || !fs.existsSync(jsonPath)) continue;
+          try {
+            const parsed = JSON.parse(fs.readFileSync(jsonPath, "utf-8"));
+            const normalized = mergeSecvendasPayload(parsed, safeId);
+            const docsList = Array.isArray(parsed.documentos) ? parsed.documentos : [];
+            itemsById.set(safeId, {
+              id: safeId,
+              receivedAt: parsed.receivedAt || normalized.created_at,
+              empreendimento: normalized.property?.empreendimento || "",
+              unidade: normalized.property?.unidade || "",
+              torre: normalized.property?.torre || "",
+              comprador: normalized.customers?.[0]?.nome || "",
+              valorTotalProposta: normalized.valorTotalProposta || 0,
+              documentosCount: docsList.length,
+              documentos: docsList,
+              origem: normalized.origem || "Secvendas ReJ",
+              proposta: parsed.proposta || normalized,
+              ficha: parsed.ficha || null
+            });
+          } catch {}
+        }
+      }
+
+      // 2. Complementar com propostas armazenadas no SQLite bridge
+      const rows = bridgeDb
+        .prepare("SELECT id, payload, created_at, updated_at FROM propostas ORDER BY updated_at DESC LIMIT 200")
+        .all() as Array<{ id: string; payload: string; created_at: string; updated_at: string }>;
+      for (const r of rows) {
+        if (itemsById.has(r.id)) continue;
+        try {
+          const p = JSON.parse(r.payload);
+          itemsById.set(r.id, {
+            id: r.id,
+            receivedAt: p.created_at || r.created_at,
+            empreendimento: p.property?.empreendimento || "",
+            unidade: p.property?.unidade || "",
+            torre: p.property?.torre || "",
+            comprador: p.customers?.[0]?.nome || "",
+            valorTotalProposta: Number(p.valorTotalProposta) || 0,
+            documentosCount: Array.isArray(p.secvendas_documentos) ? p.secvendas_documentos.length : 0,
+            documentos: p.secvendas_documentos || [],
+            origem: p.origem || "Sistema",
+            proposta: p,
+            ficha: {
+              customers: p.customers || [],
+              address: p.address || {},
+              property: p.property || {},
+              salesTeam: p.salesTeam || p.sales_team || {}
+            }
+          });
+        } catch {}
+      }
+
+      const propostas = Array.from(itemsById.values()).sort((a, b) =>
+        String(b.receivedAt || "").localeCompare(String(a.receivedAt || ""))
+      );
+
+      return res.json({
+        success: true,
+        total: propostas.length,
+        propostas
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get("/api/propostas/:id", requireSecvendasOrFirebaseAuth, (req, res) => {
+    try {
+      const safeId = sanitizeSecvendasId(req.params.id);
+      if (!safeId) {
+        return res.status(400).json({ success: false, error: "ID inválido." });
+      }
+
+      const jsonPath = resolveSafeInRecebidos(safeId, "proposta.json");
+      if (jsonPath && fs.existsSync(jsonPath)) {
+        const parsed = JSON.parse(fs.readFileSync(jsonPath, "utf-8"));
+        const rawDocs = Array.isArray(parsed.documentos) ? parsed.documentos : [];
+        const includeDataUrl = req.query.includeDataUrl !== "0";
+        const docsWithData = rawDocs.map((dm: any) => {
+          if (!includeDataUrl || !dm?.arquivo) return dm;
+          const filePath = resolveSafeInRecebidos(safeId, "documentos", sanitizeSecvendasFilename(dm.arquivo));
+          if (filePath && fs.existsSync(filePath)) {
+            const buf = fs.readFileSync(filePath);
+            const mime = dm.mimeType || "application/octet-stream";
+            return {
+              ...dm,
+              dataUrl: `data:${mime};base64,${buf.toString("base64")}`
+            };
+          }
+          return dm;
+        });
+
+        return res.json({
+          success: true,
+          id: safeId,
+          receivedAt: parsed.receivedAt,
+          proposta: parsed.proposta,
+          ficha: parsed.ficha,
+          documentos: docsWithData,
+          propostaNormalizada: mergeSecvendasPayload(parsed, safeId)
+        });
+      }
+
+      const row = bridgeDb.prepare("SELECT payload FROM propostas WHERE id = ?").get(safeId) as { payload: string } | undefined;
+      if (!row) {
+        return res.status(404).json({ success: false, error: "Proposta não encontrada." });
+      }
+
+      const payload = JSON.parse(row.payload);
+      return res.json({
+        success: true,
+        id: safeId,
+        receivedAt: payload.created_at,
+        proposta: payload,
+        ficha: {
+          customers: payload.customers || [],
+          address: payload.address || {},
+          property: payload.property || {},
+          salesTeam: payload.salesTeam || payload.sales_team || {}
+        },
+        documentos: payload.secvendas_documentos || [],
+        propostaNormalizada: payload
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get("/api/propostas/:id/documentos/:filename", requireSecvendasOrFirebaseAuth, (req, res) => {
+    const safeId = sanitizeSecvendasId(req.params.id);
+    const safeFile = sanitizeSecvendasFilename(req.params.filename);
+    if (!safeId || !safeFile) {
+      return res.status(400).json({ success: false, error: "Parâmetros inválidos." });
+    }
+    const filePath = resolveSafeInRecebidos(safeId, "documentos", safeFile);
+    if (!filePath || !fs.existsSync(filePath)) {
+      return res.status(404).json({ success: false, error: "Documento não encontrado." });
+    }
+    return res.sendFile(filePath);
+  });
+
+  // Outbound Proxy Seguro para API de Integração Secvendas ReJ (/api/secvendas/*)
+  app.get("/api/secvendas/status", (req, res) => {
+    const baseUrl = getConfiguredSecvendasUrl();
+    const keyConfigured = Boolean(getConfiguredSecvendasApiKey());
+    let localReceivedCount = 0;
+    try {
+      if (fs.existsSync(recebidosBaseDir)) {
+        localReceivedCount = fs.readdirSync(recebidosBaseDir, { withFileTypes: true }).filter(e => e.isDirectory()).length;
+      }
+    } catch {}
+    res.json({
+      success: true,
+      urlConfigured: Boolean(baseUrl),
+      apiKeyConfigured: keyConfigured,
+      localReceivedCount
+    });
+  });
+
+  const buildSecvendasAuthHeaders = (): Record<string, string> => {
+    const key = getConfiguredSecvendasApiKey();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "Accept": "application/json"
+    };
+    if (key) {
+      headers["X-API-Key"] = key;
+      headers["Authorization"] = `Bearer ${key}`;
+    }
+    return headers;
+  };
+
+  app.get("/api/secvendas/health", verifyFirebaseClientSession, async (req, res) => {
+    const baseUrl = getConfiguredSecvendasUrl();
+    if (!baseUrl) {
+      return res.status(400).json({
+        success: false,
+        error: "SECVENDAS_API_URL não configurada nas variáveis de ambiente do servidor."
+      });
+    }
+    try {
+      const parsedUrl = new URL(baseUrl);
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        return res.status(400).json({ success: false, error: "SECVENDAS_API_URL deve usar HTTP ou HTTPS." });
+      }
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      const resp = await fetch(`${baseUrl}/api/health`, {
+        method: "GET",
+        headers: buildSecvendasAuthHeaders(),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      const text = await resp.text();
+      let data: any = text;
+      try { data = JSON.parse(text); } catch {}
+      return res.status(resp.status).json({ success: resp.ok, statusCode: resp.status, data });
+    } catch (err: any) {
+      return res.status(502).json({
+        success: false,
+        error: err.name === "AbortError" ? "Timeout ao consultar /api/health da Secvendas ReJ." : err.message
+      });
+    }
+  });
+
+  app.get("/api/secvendas/propostas", verifyFirebaseClientSession, async (req, res) => {
+    const baseUrl = getConfiguredSecvendasUrl();
+    if (!baseUrl) {
+      return res.status(400).json({
+        success: false,
+        error: "SECVENDAS_API_URL não configurada nas variáveis de ambiente do servidor."
+      });
+    }
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      const resp = await fetch(`${baseUrl}/api/propostas`, {
+        method: "GET",
+        headers: buildSecvendasAuthHeaders(),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      const text = await resp.text();
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        return res.status(502).json({ success: false, error: `Resposta não-JSON de /api/propostas (HTTP ${resp.status}).` });
+      }
+      if (!resp.ok) {
+        return res.status(resp.status).json({
+          success: false,
+          error: parsed?.error || parsed?.message || `Erro HTTP ${resp.status} na API Secvendas ReJ.`
+        });
+      }
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : (parsed.propostas || parsed.data || parsed.items || []);
+      const normalizedList = (Array.isArray(rawList) ? rawList : [])
+        .map((item: any) => mergeSecvendasPayload(item, item?.id ? String(item.id) : undefined))
+        .filter((p: any) => p.property?.empreendimento || p.property?.unidade || p.customers?.[0]?.nome);
+
+      return res.json({
+        success: true,
+        total: normalizedList.length,
+        propostas: normalizedList
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        success: false,
+        error: err.name === "AbortError" ? "Timeout ao consultar /api/propostas na Secvendas ReJ." : err.message
+      });
+    }
+  });
+
+  app.get("/api/secvendas/propostas/:id", verifyFirebaseClientSession, async (req, res) => {
+    const baseUrl = getConfiguredSecvendasUrl();
+    const safeId = sanitizeSecvendasId(req.params.id);
+    if (!baseUrl) {
+      return res.status(400).json({ success: false, error: "SECVENDAS_API_URL não configurada no servidor." });
+    }
+    if (!safeId) {
+      return res.status(400).json({ success: false, error: "ID inválido." });
+    }
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 20000);
+      const resp = await fetch(`${baseUrl}/api/propostas/${encodeURIComponent(safeId)}`, {
+        method: "GET",
+        headers: buildSecvendasAuthHeaders(),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      const text = await resp.text();
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        return res.status(502).json({ success: false, error: `Resposta não-JSON da Secvendas ReJ (HTTP ${resp.status}).` });
+      }
+      if (!resp.ok) {
+        return res.status(resp.status).json({
+          success: false,
+          error: parsed?.error || parsed?.message || `Erro HTTP ${resp.status}.`
+        });
+      }
+
+      const normalized = mergeSecvendasPayload(parsed, safeId);
+      const docs = Array.isArray(parsed.documentos) ? parsed.documentos : [];
+      if (docs.length > 0) {
+        normalized.secvendas_documentos = docs;
+      }
+
+      upsertProposalToBridgeDb(normalized, "external_sync");
+      const existingIdx = recentImportedProposals.findIndex(p => p.id === normalized.id);
+      if (existingIdx !== -1) recentImportedProposals[existingIdx] = normalized;
+      else recentImportedProposals.unshift(normalized);
+      if (recentImportedProposals.length > 50) recentImportedProposals.length = 50;
+
+      return res.json({
+        success: true,
+        id: safeId,
+        proposta: normalized,
+        ficha: parsed.ficha || null,
+        documentos: docs
+      });
+    } catch (err: any) {
+      return res.status(502).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post("/api/secvendas/enviar", verifyFirebaseClientSession, async (req, res) => {
+    const baseUrl = getConfiguredSecvendasUrl();
+    if (!baseUrl) {
+      return res.status(400).json({
+        success: false,
+        error: "SECVENDAS_API_URL não configurada nas variáveis de ambiente do servidor."
+      });
+    }
+    const { proposta, ficha, documentos } = req.body || {};
+    if (!proposta || typeof proposta !== "object") {
+      return res.status(400).json({ success: false, error: "Payload 'proposta' ausente." });
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
+      const resp = await fetch(`${baseUrl}/api/proposta-documentos`, {
+        method: "POST",
+        headers: buildSecvendasAuthHeaders(),
+        body: JSON.stringify({
+          proposta,
+          ficha: ficha || {},
+          documentos: Array.isArray(documentos) ? documentos : []
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+
+      const text = await resp.text();
+      let parsed: any = text;
+      try { parsed = JSON.parse(text); } catch {}
+
+      bridgeDb
+        .prepare("INSERT INTO sync_logs (direction, endpoint, records_count, status, details, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run("push_secvendas", `${baseUrl}/api/proposta-documentos`, 1, resp.ok ? "success" : "error", `HTTP ${resp.status}`, new Date().toISOString());
+
+      return res.status(resp.status).json({
+        success: resp.ok,
+        statusCode: resp.status,
+        data: parsed
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        success: false,
+        error: err.name === "AbortError" ? "Timeout ao enviar proposta e documentos para Secvendas ReJ." : err.message
+      });
+    }
   });
 
   // Catch-all handler for unmatched /api routes (prevents fallthrough to Vite SPA index.html)

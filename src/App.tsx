@@ -91,6 +91,18 @@ import autoTable from "jspdf-autotable";
 import html2pdf from 'html2pdf.js';
 import html2canvas from 'html2canvas';
 import { generateDocxContract } from './utils/generateDocxContract';
+import mammoth from 'mammoth';
+import {
+  resolveCredenciaisParticipantes,
+  resolveAuthoritativeParties,
+  createHiddenPartyChecker
+} from './utils/contractParticipants';
+import {
+  alignWebropayToExistingProposal,
+  downloadRateioTemplateXlsx,
+  overlayTabularDeductionsOnFluxo,
+  parseRateioSpreadsheet
+} from './utils/rateioSpreadsheet';
 if (typeof window !== 'undefined') {
   (window as any).html2pdf = (window as any).html2pdf || html2pdf;
   (window as any).html2canvas = (window as any).html2canvas || html2canvas;
@@ -153,6 +165,7 @@ import {
   InstallmentTypeConfig,
   CargoCadastro,
   ModeloRateioCargo,
+  CommissionedParty,
   PaymentInstallment
 } from './types';
 import { 
@@ -166,10 +179,34 @@ import {
   isNfRepasseFormaPagamento,
   aplicarDeducaoRateioAoFluxo,
   extrairCondicoesPagamentoDoRateio,
+  resolveVencimentoFinalSerie,
   CondicaoPagamentoItem
 } from './lib/commissionCalculator';
 import { generateWebropayExcel } from './lib/webropayExporter';
 import { ParcelamentosView } from './components/ParcelamentosView';
+
+const cleanUndefinedForFirestore = <T,>(val: T): T => {
+  if (val === undefined) return undefined as unknown as T;
+  if (val === null) return null as unknown as T;
+  if (typeof val === 'number') return (Number.isFinite(val) ? val : 0) as unknown as T;
+  if (val instanceof Date) return val.toISOString() as unknown as T;
+  if (Array.isArray(val)) {
+    return val
+      .map(item => cleanUndefinedForFirestore(item))
+      .filter(item => item !== undefined) as unknown as T;
+  }
+  if (typeof val === 'object') {
+    const cleaned: Record<string, any> = {};
+    Object.keys(val as Record<string, any>).forEach(key => {
+      const cleanedVal = cleanUndefinedForFirestore((val as Record<string, any>)[key]);
+      if (cleanedVal !== undefined) {
+        cleaned[key] = cleanedVal;
+      }
+    });
+    return cleaned as T;
+  }
+  return val;
+};
 
 enum OperationType {
   CREATE = 'create',
@@ -217,10 +254,70 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
     },
     operationType,
     path
-  }
+  };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  return errInfo;
 }
+
+const safeStorageGet = (key: string, fallback = ''): string => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback;
+    const val = window.localStorage.getItem(key);
+    return val !== null ? val : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+const safeStorageSet = (key: string, value: string): void => {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore storage access errors in restricted/iframe contexts
+  }
+};
+
+type UserRoleType = 'admin' | 'user' | 'EV' | 'corretor';
+
+interface CachedUserProfile {
+  role: UserRoleType;
+  displayName?: string;
+  corretorName?: string;
+}
+
+const getCachedUserProfile = (uid: string): CachedUserProfile | null => {
+  if (!uid) return null;
+  try {
+    const raw = safeStorageGet(`rj_user_profile_${uid}`, '');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !parsed.role) return null;
+    const r = String(parsed.role);
+    if (r !== 'admin' && r !== 'user' && r !== 'EV' && r !== 'corretor') return null;
+    return {
+      role: r as UserRoleType,
+      displayName: typeof parsed.displayName === 'string' ? parsed.displayName : '',
+      corretorName: typeof parsed.corretorName === 'string' ? parsed.corretorName : '',
+    };
+  } catch {
+    return null;
+  }
+};
+
+const setCachedUserProfile = (uid: string, profile: CachedUserProfile): void => {
+  if (!uid) return;
+  try {
+    safeStorageSet(`rj_user_profile_${uid}`, JSON.stringify({
+      role: profile.role,
+      displayName: profile.displayName || '',
+      corretorName: profile.corretorName || '',
+    }));
+  } catch {
+    // Ignore storage errors
+  }
+};
 
 const getApiUrl = (endpoint: string): string => {
   const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
@@ -324,20 +421,16 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { hasError
 
 export default function App() {
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('rj_theme') === 'dark';
-    } catch {
-      return false;
-    }
+    return safeStorageGet('rj_theme') === 'dark';
   });
 
   useEffect(() => {
     if (isDarkMode) {
       document.documentElement.classList.add('dark');
-      localStorage.setItem('rj_theme', 'dark');
+      safeStorageSet('rj_theme', 'dark');
     } else {
       document.documentElement.classList.remove('dark');
-      localStorage.setItem('rj_theme', 'light');
+      safeStorageSet('rj_theme', 'light');
     }
   }, [isDarkMode]);
 
@@ -350,20 +443,36 @@ export default function App() {
   const [waterfallResult, setWaterfallResult] = useState<WaterfallResult | null>(null);
   const [isManualRateio, setIsManualRateio] = useState(false);
   const [isEditingRateio, setIsEditingRateio] = useState(false);
-  const [commissionedParties, setCommissionedParties] = useState([
-    { role: 'Corretor', name: '', percentage: 2.50, taxaPremio: 0, deduction: 0 },
-    { role: 'Gerente', name: '', percentage: 0.50, taxaPremio: 0, deduction: 0 },
-    { role: 'Diretor de Vendas', name: '', percentage: 0.20, taxaPremio: 0, deduction: 0 },
-    { role: 'Diretor Comercial 1', name: '', percentage: 0.40, taxaPremio: 0, deduction: 0 },
-    { role: 'Diretor Comercial 3', name: '', percentage: 0.40, taxaPremio: 0, deduction: 0 },
-    { role: 'Jurídico', name: '', percentage: 0.10, taxaPremio: 0, deduction: 0 },
-    { role: 'Imobiliária', name: '', percentage: 0.90, taxaPremio: 0, deduction: 0 },
+  const [commissionedParties, setCommissionedParties] = useState<CommissionedParty[]>([
+    { role: 'Corretor', name: '', percentage: 2.50, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Gerente', name: '', percentage: 0.50, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Diretor de Vendas', name: '', percentage: 0.20, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Diretor Comercial 1', name: '', percentage: 0.40, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Diretor Comercial 3', name: '', percentage: 0.40, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Jurídico', name: '', percentage: 0.10, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Imobiliária', name: '', percentage: 0.90, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
   ]);
   const [isSimulating, setIsSimulating] = useState(false);
   const [isRecalculating, setIsRecalculating] = useState(false);
   const [isExportingDashboard, setIsExportingDashboard] = useState(false);
   const [isExportingToSheets, setIsExportingToSheets] = useState(false);
   const [isExportingWebropay, setIsExportingWebropay] = useState(false);
+  const [isImportingRateioSheet, setIsImportingRateioSheet] = useState(false);
+  const [rateioSpreadsheetNotice, setRateioSpreadsheetNotice] = useState<{
+    fileName: string;
+    parcelasCount: number;
+    cargosCount: number;
+    vgv: number;
+    comissaoPct: number;
+    warnings: string[];
+  } | null>(null);
+  const rateioSheetInputRef = useRef<HTMLInputElement>(null);
+  const [proposalJsonModal, setProposalJsonModal] = useState<{
+    title: string;
+    subtitle: string;
+    fileName: string;
+    jsonText: string;
+  } | null>(null);
   const [isUploadingToDrive, setIsUploadingToDrive] = useState(false);
   const [isDownloadingContrato, setIsDownloadingContrato] = useState(false);
   const [view, setView] = useState<'extract' | 'dashboard' | 'inbox' | 'empreendimentos' | 'usuarios' | 'rateio' | 'parcelamentos' | 'cargos' | 'asaas' | 'webhook_propostas' | 'ranking'>('extract');
@@ -422,9 +531,13 @@ export default function App() {
   const [unreadNotificationsCount, setUnreadNotificationsCount] = useState(0);
   const [showNotificationsDropdown, setShowNotificationsDropdown] = useState(false);
   const [incomingProposalNotification, setIncomingProposalNotification] = useState<any | null>(null);
-  const [isSoundEnabled, setIsSoundEnabled] = useState(() => localStorage.getItem('rj_sound_notifications') !== 'false');
+  const [isSoundEnabled, setIsSoundEnabled] = useState(() => safeStorageGet('rj_sound_notifications', 'true') !== 'false');
   const [browserNotificationsGranted, setBrowserNotificationsGranted] = useState(() => {
-    return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
+    try {
+      return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
+    } catch {
+      return false;
+    }
   });
   const lastKnownNotificationIdRef = useRef<string | null>(null);
 
@@ -486,22 +599,15 @@ export default function App() {
   const [isSendingEmail, setIsSendingEmail] = useState(false);
   const [gmailApiError, setGmailApiError] = useState<{ message: string; link?: string } | null>(null);
   const [authMode, setAuthMode] = useState<'google' | 'email'>(() => {
-    try {
-      return (localStorage.getItem('preferred_auth_mode') as 'google' | 'email') || 'email';
-    } catch {
-      return 'email';
-    }
+    const saved = safeStorageGet('preferred_auth_mode', 'email');
+    return saved === 'google' || saved === 'email' ? saved : 'email';
   });
   const [showAuthPassword, setShowAuthPassword] = useState(false);
   const switchAuthMode = (mode: 'google' | 'email') => {
     setAuthMode(mode);
     setAuthError(null);
     setAuthSuccessMessage(null);
-    try {
-      localStorage.setItem('preferred_auth_mode', mode);
-    } catch {
-      // ignore
-    }
+    safeStorageSet('preferred_auth_mode', mode);
   };
   const [isRegistering, setIsRegistering] = useState(false);
   const [authEmail, setAuthEmail] = useState('');
@@ -558,6 +664,8 @@ export default function App() {
   const [percentualComissao, setPercentualComissao] = useState(5);
   const [allUsers, setAllUsers] = useState<any[]>([]);
   const [isLoadingUsers, setIsLoadingUsers] = useState(false);
+  const [usersLoadError, setUsersLoadError] = useState<string | null>(null);
+  const [usersReloadKey, setUsersReloadKey] = useState(0);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [activeCaptureId, setActiveCaptureId] = useState<string | null>(null);
@@ -565,7 +673,7 @@ export default function App() {
   // Assinafy Electronic Signature States
   const [assinafyTokens, setAssinafyTokens] = useState<Array<{ id: string; name: string; token: string }>>(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem('rj_assinafy_tokens') || '[]');
+      const saved = JSON.parse(safeStorageGet('rj_assinafy_tokens', '[]'));
       if (Array.isArray(saved) && saved.length > 0) {
         return saved.map((item: any, idx: number) => ({
           id: String(item?.id || `assinafy_${idx + 1}`),
@@ -576,11 +684,11 @@ export default function App() {
     } catch {
       // fallback to legacy single token
     }
-    const legacyToken = localStorage.getItem('rj_assinafy_token') || '';
+    const legacyToken = safeStorageGet('rj_assinafy_token', '');
     return [{ id: 'assinafy_default', name: 'Token Principal', token: legacyToken }];
   });
   const [activeAssinafyTokenId, setActiveAssinafyTokenId] = useState<string>(() => {
-    return localStorage.getItem('rj_assinafy_active_token_id') || 'assinafy_default';
+    return safeStorageGet('rj_assinafy_active_token_id', 'assinafy_default') || 'assinafy_default';
   });
   const [newAssinafyTokenForm, setNewAssinafyTokenForm] = useState<{ name: string; token: string }>({ name: '', token: '' });
   const [showAddAssinafyTokenForm, setShowAddAssinafyTokenForm] = useState(false);
@@ -589,10 +697,11 @@ export default function App() {
     return assinafyTokens.find(t => t.id === activeAssinafyTokenId) || assinafyTokens[0] || { id: 'assinafy_default', name: 'Token Principal', token: '' };
   }, [assinafyTokens, activeAssinafyTokenId]);
   const assinafyToken = activeAssinafyProfile.token;
-  const [isSandboxAssinafy, setIsSandboxAssinafy] = useState(() => localStorage.getItem('rj_assinafy_sandbox') !== 'false');
+  const [isSandboxAssinafy, setIsSandboxAssinafy] = useState(() => safeStorageGet('rj_assinafy_sandbox', 'true') !== 'false');
   const [assinafyEnvelopes, setAssinafyEnvelopes] = useState<any[]>(() => {
     try {
-      return JSON.parse(localStorage.getItem('rj_assinafy_envelopes') || '[]');
+      const parsed = JSON.parse(safeStorageGet('rj_assinafy_envelopes', '[]'));
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
@@ -615,8 +724,8 @@ export default function App() {
   const [showConfigPanel, setShowConfigPanel] = useState(false);
 
   // Asaas Payment Integration States
-  const [asaasToken, setAsaasToken] = useState(() => localStorage.getItem('rj_asaas_token') || '');
-  const [asaasEnv, setAsaasEnv] = useState<'sandbox' | 'production'>(() => (localStorage.getItem('rj_asaas_env') as any) || 'sandbox');
+  const [asaasToken, setAsaasToken] = useState(() => safeStorageGet('rj_asaas_token', ''));
+  const [asaasEnv, setAsaasEnv] = useState<'sandbox' | 'production'>(() => (safeStorageGet('rj_asaas_env', 'sandbox') as any) || 'sandbox');
   const [asaasBalance, setAsaasBalance] = useState<number>(45320.80);
   const [asaasPayments, setAsaasPayments] = useState<any[]>([]);
   const [asaasTransfers, setAsaasTransfers] = useState<any[]>([]);
@@ -1036,67 +1145,13 @@ export default function App() {
     const seenEmails = new Set<string>();
     const seenCpfs = new Set<string>();
 
-    const allPartySources = [
-      ...((currentResult as any).commissioned_parties || []),
-      ...((currentResult as any).commissionedParties || []),
-      ...((currentResult as any).manual_waterfall?.participantes || []),
-      ...(partiesList || []),
-      ...(commissionedParties || [])
-    ];
-
-    // Mapear com precisão cargos flegados para ocultar e somar na Imobiliária
-    const hiddenRolesSet = new Set<string>();
-    const visibleRolesSet = new Set<string>();
-    const hiddenRoleAndNameSet = new Set<string>();
-
-    allPartySources.forEach((p: any) => {
-      const rNorm = p.role ? p.role.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-      if (!rNorm) return;
-      if (p.hideAndSum) {
-        hiddenRolesSet.add(rNorm);
-        if (p.name) {
-          p.name.split(',').forEach((n: string) => {
-            const nNorm = n.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-            if (nNorm) hiddenRoleAndNameSet.add(`${rNorm}:::${nNorm}`);
-          });
-        }
-      } else {
-        visibleRolesSet.add(rNorm);
-      }
+    const { isPartyHidden, participants: credenciaisEquipe } = resolveCredenciaisParticipantes({
+      data: currentResult,
+      cargosList,
+      liveCommissionedParties: commissionedParties,
+      activeResultId: result?.id,
+      overrideParties: partiesList
     });
-
-    const isPartyHidden = (role?: string, name?: string, partyObj?: any): boolean => {
-      if (partyObj && typeof partyObj.hideAndSum === 'boolean') {
-        return partyObj.hideAndSum;
-      }
-      if (role && isImobiliariaRole(role)) return false;
-      if (name && isImobiliariaRole(name)) return false;
-
-      const roleNorm = role ? role.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-      const nameNorm = name ? name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-
-      // Se temos o cargo e nome combinados, verificar se esse cargo específico foi flegado
-      if (roleNorm && nameNorm && hiddenRoleAndNameSet.has(`${roleNorm}:::${nameNorm}`)) {
-        return true;
-      }
-
-      // Se o cargo foi flegado para ocultação (e não possui nenhuma instância explícita visível)
-      if (roleNorm && !visibleRolesSet.has(roleNorm)) {
-        if (hiddenRolesSet.has(roleNorm)) return true;
-        for (const hr of hiddenRolesSet) {
-          if (hr === roleNorm) return true;
-          const numRole = roleNorm.match(/\b([0-9]+)\b/)?.[1];
-          const numHr = hr.match(/\b([0-9]+)\b/)?.[1];
-          if (numRole && numHr && numRole !== numHr) {
-            continue;
-          }
-          if (roleNorm.includes(hr) || hr.includes(roleNorm)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    };
 
     // 1. Contratantes / Compradores (todos os proponentes compradores qualificados no contrato)
     const rawCustomers = (currentResult.customers && currentResult.customers.length > 0)
@@ -1155,84 +1210,30 @@ export default function App() {
     seenEmails.add('superintendenterodolfo@gmail.com');
     seenCpfs.add('29881101000109');
 
-    // 3. Corretores Associados e Equipe de Vendas (Item III e Cláusula de Partilha do Contrato)
-    const activeParties = (currentResult as any).manual_waterfall?.participantes || (currentResult as any).commissionedParties || (currentResult as any).commissioned_parties || partiesList || [];
+    // 3. Corretores Associados e Equipe de Vendas (estritamente a partir de Credenciais dos Participantes na Venda)
+    credenciaisEquipe.forEach((part) => {
+      const lower = part.nome.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+      if (seenNames.has(lower)) return;
 
-    activeParties.forEach((p: any) => {
-      // Ignorar participantes flegados para ocultar ou somados na Imobiliária
-      if (p.hideAndSum || isPartyHidden(p.role, p.name, p)) return;
-      if (isImobiliariaRole(p.role) || isImobiliariaRole(p.name) || (p.name || '').toLowerCase().includes('rodolfo jerry')) return;
-      if (!p.name || p.name.includes('___')) return;
+      const mEmail = part.email ? part.email.trim() : '';
+      const mCpfDigits = part.cpf && part.cpf !== '-' ? part.cpf.replace(/\D/g, '') : '';
 
-      const names = p.name.split(',').map((n: string) => n.trim()).filter(Boolean);
-      names.forEach((nameTrimmed: string) => {
-        if (isPartyHidden(p.role, nameTrimmed, p)) return;
-        const lower = nameTrimmed.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-        if (seenNames.has(lower)) return;
+      // Se o CPF ou e-mail já pertence à Imobiliária ou a outro signatário, não duplicar
+      if (mEmail && seenEmails.has(mEmail.toLowerCase())) return;
+      if (mCpfDigits && mCpfDigits.length >= 11 && seenCpfs.has(mCpfDigits)) return;
 
-        // Buscar dados completos no cadastro de Cargos/Participantes Cadastrados (e-mail estritamente idêntico)
-        const match = findCargoByName(nameTrimmed, cargosList);
-        const mEmail = match?.email ? match.email.trim() : '';
-        const mCpfDigits = match?.cpf_cnpj ? match.cpf_cnpj.replace(/\D/g, '') : '';
+      seenNames.add(lower);
+      if (mEmail) seenEmails.add(mEmail.toLowerCase());
+      if (mCpfDigits && mCpfDigits.length >= 11) seenCpfs.add(mCpfDigits);
 
-        // Se o CPF já pertence à Imobiliária ou a outro signatário, não duplicar
-        if (mEmail && seenEmails.has(mEmail.toLowerCase())) return;
-        if (mCpfDigits && mCpfDigits.length >= 11 && seenCpfs.has(mCpfDigits)) return;
-
-        seenNames.add(lower);
-        if (mEmail) seenEmails.add(mEmail.toLowerCase());
-        if (mCpfDigits && mCpfDigits.length >= 11) seenCpfs.add(mCpfDigits);
-
-        list.push({
-          name: match?.nome || nameTrimmed,
-          email: mEmail,
-          cpf: match?.cpf_cnpj || '',
-          phone: match?.telefone || '',
-          role: p.role || match?.cargo || 'Corretor'
-        });
+      list.push({
+        name: part.nome,
+        email: mEmail,
+        cpf: part.cpf !== '-' ? part.cpf : '',
+        phone: part.telefone || '',
+        role: part.cargo || 'Corretor'
       });
     });
-
-    // Incluir membros da equipe de vendas (salesTeam) não mapeados ainda
-    if (currentResult.salesTeam) {
-      const st = currentResult.salesTeam;
-      const teamEntries = [
-        { name: st.corretor1, role: 'Corretor 1' },
-        { name: st.corretor2, role: 'Corretor 2' },
-        { name: st.gerente, role: 'Gerente de Vendas' },
-        { name: st.diretor, role: 'Diretor Comercial' },
-        { name: st.coordenador, role: 'Coordenador' }
-      ];
-
-      teamEntries.forEach(entry => {
-        if (entry.name && entry.name.trim() && !entry.name.includes('___')) {
-          if (isPartyHidden(entry.role, entry.name)) return;
-          if (isImobiliariaRole(entry.role) || isImobiliariaRole(entry.name) || entry.name.toLowerCase().includes('rodolfo jerry')) return;
-
-          const lower = entry.name.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-          if (seenNames.has(lower)) return;
-
-          const match = findCargoByName(entry.name, cargosList);
-          const mEmail = match?.email ? match.email.trim() : '';
-          const mCpfDigits = match?.cpf_cnpj ? match.cpf_cnpj.replace(/\D/g, '') : '';
-
-          if (mEmail && seenEmails.has(mEmail.toLowerCase())) return;
-          if (mCpfDigits && mCpfDigits.length >= 11 && seenCpfs.has(mCpfDigits)) return;
-
-          seenNames.add(lower);
-          if (mEmail) seenEmails.add(mEmail.toLowerCase());
-          if (mCpfDigits && mCpfDigits.length >= 11) seenCpfs.add(mCpfDigits);
-
-          list.push({
-            name: match?.nome || entry.name.trim(),
-            email: mEmail,
-            cpf: match?.cpf_cnpj || '',
-            phone: match?.telefone || '',
-            role: entry.role || match?.cargo || 'Corretor'
-          });
-        }
-      });
-    }
 
     // 4. Testemunhas Instrumentárias (duas testemunhas obrigatórias para constarem no Assinafy e no contrato)
     const witnessCargos = (cargosList || []).filter(c => {
@@ -1544,15 +1545,16 @@ export default function App() {
   };
 
   const normalizeUserRole = (raw: any, fallbackIsAdmin: boolean): 'admin' | 'user' | 'EV' | 'corretor' => {
+    if (fallbackIsAdmin) return 'admin';
     const val = String(raw || '').trim().toLowerCase();
     if (val === 'corretor') return 'corretor';
     if (val === 'admin') return 'admin';
     if (val === 'ev') return 'EV';
     if (val === 'user') return 'user';
-    return fallbackIsAdmin ? 'admin' : 'user';
+    return 'user';
   };
 
-  const isRootAdminEmail = user?.email?.toLowerCase() === 'propostasrej@gmail.com';
+  const isRootAdminEmail = user?.email?.trim().toLowerCase() === 'propostasrej@gmail.com';
   const isCorretor = userRole === 'corretor';
   const isAdmin = !isCorretor && (userRole === 'admin' || isRootAdminEmail);
   const isDashboardReadOnly = isReadOnly || isCorretor;
@@ -1683,6 +1685,8 @@ export default function App() {
   // Empreendimentos and Properties Management State
   const [showEmpreendimentoModal, setShowEmpreendimentoModal] = useState(false);
   const [editingEmpreendimento, setEditingEmpreendimento] = useState<Empreendimento | null>(null);
+  const [empreendimentoToDelete, setEmpreendimentoToDelete] = useState<Empreendimento | null>(null);
+  const [isDeletingEmpreendimento, setIsDeletingEmpreendimento] = useState(false);
   const [empreendimentoForm, setEmpreendimentoForm] = useState({
     nome: '',
     construtora: '',
@@ -1854,7 +1858,7 @@ export default function App() {
         }
       } catch (err) {
         console.warn("Could not fetch user settings, falling back to localStorage", err);
-        existingId = localStorage.getItem('dashboard_spreadsheet_id');
+        existingId = safeStorageGet('dashboard_spreadsheet_id') || null;
       }
       
       const { spreadsheetUrl, spreadsheetId } = await safeFetchJson('/api/export/sheets', {
@@ -1875,16 +1879,16 @@ export default function App() {
         } catch (err) {
           console.error("Error saving dashboard spreadsheet ID to Firestore:", err);
         }
-        localStorage.setItem('dashboard_spreadsheet_id', spreadsheetId);
+        safeStorageSet('dashboard_spreadsheet_id', spreadsheetId);
       }
       window.open(spreadsheetUrl, '_blank');
     } catch (error: any) {
       console.error('Erro ao exportar dashboard:', error);
       if (error.status === 401 || (error.data && error.data.reauth)) {
         setNeedsGoogleAuth(true);
-        alert('Sua sessão do Google expirou ou precisa de reautorização. Por favor, utilize o botão "Reconectar agora" no topo para reautenticar.');
+        showToast('Sua sessão do Google expirou. Clique em "Reconectar agora" no topo para reautenticar.', 'error');
       } else {
-        alert('Erro ao exportar dashboard para o Google Sheets: ' + (error.message || error));
+        showToast('Erro ao exportar dashboard para o Google Sheets: ' + (error.message || error), 'error');
       }
     } finally {
       setIsExportingDashboard(false);
@@ -1919,7 +1923,7 @@ export default function App() {
       }));
 
       const storageKey = `spreadsheet_id_${result.id || 'temp'}`;
-      const existingId = result.spreadsheet_id || localStorage.getItem(storageKey);
+      const existingId = result.spreadsheet_id || safeStorageGet(storageKey) || null;
 
       const { spreadsheetUrl, spreadsheetId } = await safeFetchJson('/api/export/sheets', {
         method: 'POST',
@@ -1943,10 +1947,10 @@ export default function App() {
             console.error("Error updating extraction spreadsheet ID in Firestore:", err);
           }
         }
-        localStorage.setItem(storageKey, spreadsheetId);
+        safeStorageSet(storageKey, spreadsheetId);
       }
       window.open(spreadsheetUrl, '_blank');
-      alert('Tabela exportada com sucesso para o Google Sheets!');
+      showToast('Tabela exportada com sucesso para o Google Sheets!', 'success');
     } catch (error: any) {
       console.error('Erro ao exportar:', error);
       if (error.status === 401 || (error.data && error.data.reauth)) {
@@ -1957,7 +1961,7 @@ export default function App() {
         }
         return;
       }
-      alert(error.message || 'Erro ao exportar para o Google Sheets. Tente novamente.');
+      showToast(error.message || 'Erro ao exportar para o Google Sheets. Tente novamente.', 'error');
     } finally {
       setIsExportingToSheets(false);
     }
@@ -2503,107 +2507,259 @@ export default function App() {
     }
   }, []);
 
+  const pendingAuthCustomNameRef = useRef<string | null>(null);
+  const syncProfileInFlightRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
+
   const syncUserProfile = async (authenticatedUser: User, customName?: string) => {
-    try {
-      const userRef = doc(db, 'users', authenticatedUser.uid);
-      const userDoc = await getDoc(userRef);
-      const isDefaultAdmin = authenticatedUser.email?.toLowerCase() === 'propostasrej@gmail.com';
-      if (userDoc.exists()) {
-        const uData = userDoc.data() || {};
-        const role = normalizeUserRole(uData.role, isDefaultAdmin);
-        setUserProfileDisplayName(String(uData.displayName || authenticatedUser.displayName || '').trim());
-        setUserProfileCorretorName(String(uData.corretorName || '').trim());
-        setIsUserProfileLoaded(true);
-        setUserRole(role);
-        if (role === 'corretor') {
-          setView('dashboard');
-          setIsEditing(false);
-        }
-      } else {
-        let initialRole: 'admin' | 'user' | 'EV' | 'corretor' = isDefaultAdmin ? 'admin' : 'user';
-        let inheritedCorretorName = '';
-        let inheritedDisplayName = '';
-        // If an admin pre-registered this email with a role (e.g. corretor) under another UID, inherit it
-        if (!isDefaultAdmin && authenticatedUser.email) {
-          try {
-            const emailQuery = query(collection(db, 'users'), where('email', '==', authenticatedUser.email));
-            const emailSnap = await getDocs(emailQuery);
-            const matchedCorretor = emailSnap.docs.find(d => String(d.data()?.role || '').trim().toLowerCase() === 'corretor');
-            if (matchedCorretor) {
-              initialRole = 'corretor';
-              inheritedCorretorName = String(matchedCorretor.data()?.corretorName || '').trim();
-              inheritedDisplayName = String(matchedCorretor.data()?.displayName || '').trim();
+    const effectiveCustomName = customName || pendingAuthCustomNameRef.current || undefined;
+    if (
+      syncProfileInFlightRef.current &&
+      syncProfileInFlightRef.current.uid === authenticatedUser.uid &&
+      !customName
+    ) {
+      return syncProfileInFlightRef.current.promise;
+    }
+
+    const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+      Promise.race([
+        promise,
+        new Promise<T>((_, reject) =>
+          setTimeout(() => reject(new Error(`Timeout ao ${label}`)), ms)
+        )
+      ]);
+
+    const run = async () => {
+      const isDefaultAdmin = authenticatedUser.email?.trim().toLowerCase() === 'propostasrej@gmail.com';
+      const cachedProfile = getCachedUserProfile(authenticatedUser.uid);
+      try {
+        const userRef = doc(db, 'users', authenticatedUser.uid);
+        const userDoc = await withTimeout(getDoc(userRef), 4000, 'carregar perfil do usuário');
+        if (userDoc.exists()) {
+          const uData = userDoc.data() || {};
+          const role = normalizeUserRole(uData.role, isDefaultAdmin);
+          const resolvedName = String(uData.displayName || authenticatedUser.displayName || effectiveCustomName || '').trim();
+          const resolvedCorretorName = String(uData.corretorName || '').trim();
+          setUserProfileDisplayName(resolvedName);
+          setUserProfileCorretorName(resolvedCorretorName);
+          setIsUserProfileLoaded(true);
+          setUserRole(role);
+          setCachedUserProfile(authenticatedUser.uid, {
+            role,
+            displayName: resolvedName,
+            corretorName: resolvedCorretorName,
+          });
+          if (role === 'corretor') {
+            setView('dashboard');
+            setIsEditing(false);
+          }
+        } else {
+          let initialRole: 'admin' | 'user' | 'EV' | 'corretor' = isDefaultAdmin ? 'admin' : 'user';
+          let inheritedCorretorName = '';
+          let inheritedDisplayName = '';
+          // If an admin pre-registered this email with a role (e.g. corretor) under another UID, inherit it
+          if (!isDefaultAdmin && authenticatedUser.email) {
+            try {
+              const rawEmail = authenticatedUser.email.trim();
+              const lowerEmail = rawEmail.toLowerCase();
+              let emailDocs: any[] = [];
+              const emailQuery = query(collection(db, 'users'), where('email', '==', rawEmail));
+              const emailSnap = await withTimeout(getDocs(emailQuery), 2500, 'consultar perfil por e-mail');
+              emailDocs = emailSnap.docs;
+              if (emailDocs.length === 0 && lowerEmail !== rawEmail) {
+                const lowerSnap = await withTimeout(
+                  getDocs(query(collection(db, 'users'), where('email', '==', lowerEmail))),
+                  2000,
+                  'consultar perfil por e-mail normalizado'
+                );
+                emailDocs = lowerSnap.docs;
+              }
+              const matchedPreReg = emailDocs.find(d => d.id !== authenticatedUser.uid && d.data()?.role);
+              if (matchedPreReg) {
+                const preData = matchedPreReg.data() || {};
+                initialRole = normalizeUserRole(preData.role, false);
+                inheritedCorretorName = String(preData.corretorName || '').trim();
+                inheritedDisplayName = String(preData.displayName || '').trim();
+              }
+            } catch {
+              // Ignore secondary email lookup error
             }
-          } catch {
-            // Ignore secondary email lookup error
+          }
+          const resolvedDisplayName = inheritedDisplayName || effectiveCustomName || authenticatedUser.displayName || authenticatedUser.email?.split('@')[0] || 'Usuário';
+          try {
+            await withTimeout(
+              setDoc(userRef, {
+                email: (authenticatedUser.email || '').trim().toLowerCase(),
+                displayName: resolvedDisplayName,
+                ...(inheritedCorretorName ? { corretorName: inheritedCorretorName } : {}),
+                photoURL: authenticatedUser.photoURL || '',
+                role: initialRole,
+                created_at: new Date().toISOString()
+              }, { merge: true }),
+              4000,
+              'salvar perfil do usuário'
+            );
+          } catch (saveProfileErr) {
+            console.warn('Não foi possível persistir perfil inicial agora (continuando sessão):', saveProfileErr);
+          }
+          setUserProfileDisplayName(resolvedDisplayName);
+          setUserProfileCorretorName(inheritedCorretorName);
+          setIsUserProfileLoaded(true);
+          setUserRole(initialRole);
+          setCachedUserProfile(authenticatedUser.uid, {
+            role: initialRole,
+            displayName: resolvedDisplayName,
+            corretorName: inheritedCorretorName,
+          });
+          if (initialRole === 'corretor') {
+            setView('dashboard');
+            setIsEditing(false);
           }
         }
-        const resolvedDisplayName = inheritedDisplayName || authenticatedUser.displayName || customName || authenticatedUser.email?.split('@')[0] || 'Usuário';
-        await setDoc(userRef, {
-          email: authenticatedUser.email || '',
-          displayName: resolvedDisplayName,
-          ...(inheritedCorretorName ? { corretorName: inheritedCorretorName } : {}),
-          photoURL: authenticatedUser.photoURL || '',
-          role: initialRole,
-          created_at: new Date().toISOString()
-        });
-        setUserProfileDisplayName(resolvedDisplayName);
-        setUserProfileCorretorName(inheritedCorretorName);
+      } catch (err: any) {
+        if (err.code === 'unavailable' || (err.message && (err.message.includes('offline') || err.message.includes('Timeout')))) {
+          console.warn("Sincronização de perfil lenta/offline, usando fallback de sessão:", err?.message || err);
+        } else {
+          console.error("Erro ao sincronizar perfil do usuário:", err);
+        }
+        const fallbackRole: UserRoleType = isDefaultAdmin
+          ? 'admin'
+          : (cachedProfile?.role || 'user');
+        const fallbackDisplay = cachedProfile?.displayName || String(effectiveCustomName || authenticatedUser.displayName || '').trim();
+        const fallbackCorretor = cachedProfile?.corretorName || '';
+        setUserProfileDisplayName(fallbackDisplay);
+        setUserProfileCorretorName(fallbackCorretor);
         setIsUserProfileLoaded(true);
-        setUserRole(initialRole);
-        if (initialRole === 'corretor') {
-          setView('dashboard');
-          setIsEditing(false);
+        setUserRole(fallbackRole);
+      } finally {
+        pendingAuthCustomNameRef.current = null;
+        setIsUserProfileLoaded(true);
+        setUserRole(prev => prev ?? (isDefaultAdmin ? 'admin' : (cachedProfile?.role || 'user')));
+        if (syncProfileInFlightRef.current?.uid === authenticatedUser.uid) {
+          syncProfileInFlightRef.current = null;
         }
       }
-    } catch (err: any) {
-      if (err.code === 'unavailable' || (err.message && err.message.includes('offline'))) {
-        console.warn("Usuário offline, sincronização de perfil adiada.");
-      } else {
-        console.error("Erro ao sincronizar perfil do usuário:", err);
-      }
-      setUserProfileDisplayName(String(authenticatedUser.displayName || '').trim());
-      setUserProfileCorretorName('');
-      setIsUserProfileLoaded(true);
-      if (authenticatedUser.email?.toLowerCase() === 'propostasrej@gmail.com') {
-        setUserRole('admin');
-      } else {
-        setUserRole('user');
-      }
-    }
+    };
+
+    const promise = run();
+    syncProfileInFlightRef.current = { uid: authenticatedUser.uid, promise };
+    return promise;
   };
 
+  const lastAuthUidRef = useRef<string | null>(null);
+
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (authenticatedUser) => {
-      setUser(authenticatedUser);
-      if (authenticatedUser) {
-        setUserRole(null);
-        setIsUserProfileLoaded(false);
-        await syncUserProfile(authenticatedUser);
-      } else {
-        googleAccessTokenRef.current = null;
-        setUserRole(null);
-        setUserProfileDisplayName('');
-        setUserProfileCorretorName('');
-        setIsUserProfileLoaded(false);
+    let settled = false;
+    const safetyTimer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        setIsAuthReady(true);
+        setUserRole(prev => {
+          if (prev !== null) return prev;
+          const cur = auth.currentUser;
+          if (!cur) return prev;
+          const isDefAdmin = cur.email?.trim().toLowerCase() === 'propostasrej@gmail.com';
+          if (isDefAdmin) return 'admin';
+          const cached = getCachedUserProfile(cur.uid);
+          return cached?.role || 'user';
+        });
       }
-      setIsAuthReady(true);
-    });
-    return () => unsubscribe();
+    }, 3500);
+
+    const unsubscribe = onAuthStateChanged(
+      auth,
+      async (authenticatedUser) => {
+        try {
+          setUser(authenticatedUser);
+          if (authenticatedUser) {
+            const isUidChange = lastAuthUidRef.current !== authenticatedUser.uid;
+            lastAuthUidRef.current = authenticatedUser.uid;
+            const isDefAdmin = authenticatedUser.email?.trim().toLowerCase() === 'propostasrej@gmail.com';
+            const cachedProfile = getCachedUserProfile(authenticatedUser.uid);
+
+            if (isDefAdmin) {
+              setUserRole('admin');
+              setUserProfileDisplayName(cachedProfile?.displayName || String(authenticatedUser.displayName || '').trim());
+              setIsUserProfileLoaded(true);
+              settled = true;
+              clearTimeout(safetyTimer);
+              setIsAuthReady(true);
+              void syncUserProfile(authenticatedUser);
+            } else if (cachedProfile) {
+              setUserRole(cachedProfile.role);
+              setUserProfileDisplayName(cachedProfile.displayName || String(authenticatedUser.displayName || '').trim());
+              setUserProfileCorretorName(cachedProfile.corretorName || '');
+              setIsUserProfileLoaded(
+                cachedProfile.role !== 'corretor' ||
+                Boolean(cachedProfile.corretorName || cachedProfile.displayName)
+              );
+              if (cachedProfile.role === 'corretor') {
+                setView('dashboard');
+                setIsEditing(false);
+              }
+              settled = true;
+              clearTimeout(safetyTimer);
+              setIsAuthReady(true);
+              void syncUserProfile(authenticatedUser);
+            } else {
+              if (isUidChange) {
+                setUserRole(null);
+                setIsUserProfileLoaded(false);
+              }
+              await Promise.race([
+                syncUserProfile(authenticatedUser),
+                new Promise<void>((resolve) => setTimeout(resolve, 4500))
+              ]);
+              setUserRole(prev => prev ?? (isDefAdmin ? 'admin' : 'user'));
+              setIsUserProfileLoaded(true);
+            }
+          } else {
+            lastAuthUidRef.current = null;
+            googleAccessTokenRef.current = null;
+            setUserRole(null);
+            setUserProfileDisplayName('');
+            setUserProfileCorretorName('');
+            setIsUserProfileLoaded(false);
+          }
+        } catch (authSyncErr) {
+          console.warn('Falha ao processar alteração de sessão:', authSyncErr);
+        } finally {
+          settled = true;
+          clearTimeout(safetyTimer);
+          setIsAuthReady(true);
+        }
+      },
+      (authListenerError) => {
+        console.warn('Erro no observador de autenticação:', authListenerError);
+        settled = true;
+        clearTimeout(safetyTimer);
+        setIsAuthReady(true);
+      }
+    );
+    return () => {
+      clearTimeout(safetyTimer);
+      unsubscribe();
+    };
   }, []);
 
   // Real-time role & profile sync so role or broker name changes in Firestore update the UI immediately
   useEffect(() => {
     if (!user) return;
-    const isDefaultAdmin = user.email?.toLowerCase() === 'propostasrej@gmail.com';
+    const isDefaultAdmin = user.email?.trim().toLowerCase() === 'propostasrej@gmail.com';
     const userRef = doc(db, 'users', user.uid);
     const unsubscribe = onSnapshot(userRef, (snap) => {
       if (snap.exists()) {
         const uData = snap.data() || {};
         const nextRole = normalizeUserRole(uData.role, isDefaultAdmin);
-        setUserProfileDisplayName(String(uData.displayName || user.displayName || '').trim());
-        setUserProfileCorretorName(String(uData.corretorName || '').trim());
+        const nextDisplayName = String(uData.displayName || user.displayName || '').trim();
+        const nextCorretorName = String(uData.corretorName || '').trim();
+        setUserProfileDisplayName(nextDisplayName);
+        setUserProfileCorretorName(nextCorretorName);
         setIsUserProfileLoaded(true);
+        setCachedUserProfile(user.uid, {
+          role: nextRole,
+          displayName: nextDisplayName,
+          corretorName: nextCorretorName,
+        });
         setUserRole(prev => {
           if (prev !== nextRole && nextRole === 'corretor') {
             setView('dashboard');
@@ -2716,8 +2872,9 @@ export default function App() {
     setIsAuthSubmitting(true);
     try {
       if (isRegistering) {
-        const cred = await createUserWithEmailAndPassword(auth, emailTrimmed, authPassword);
         const nameToUse = authDisplayName.trim() || emailTrimmed.split('@')[0];
+        pendingAuthCustomNameRef.current = nameToUse;
+        const cred = await createUserWithEmailAndPassword(auth, emailTrimmed, authPassword);
         try {
           await updateProfile(cred.user, { displayName: nameToUse });
         } catch (nameErr) {
@@ -2744,6 +2901,15 @@ export default function App() {
       } else if (err.code === 'auth/invalid-email') {
         console.warn("Formato de email inválido:", err.code);
         msg = "Formato de e-mail inválido. Verifique o endereço digitado.";
+      } else if (err.code === 'auth/operation-not-allowed') {
+        console.warn("Provedor E-mail/Senha não habilitado no Firebase Console:", err.code);
+        msg = "O login por E-mail e Senha ainda não foi ativado no Firebase Console. Utilize 'Conta Google' ou ative o provedor E-mail/Senha no Firebase.";
+      } else if (err.code === 'auth/user-disabled') {
+        console.warn("Usuário desativado:", err.code);
+        msg = "Esta conta de usuário foi desativada. Entre em contato com o administrador.";
+      } else if (err.code === 'auth/too-many-requests') {
+        console.warn("Muitas tentativas:", err.code);
+        msg = "Muitas tentativas de acesso seguidas. Aguarde alguns minutos e tente novamente.";
       } else if (err.code === 'auth/network-request-failed') {
         console.warn("Falha de rede na autenticação por email:", err);
         msg = "Falha de rede. Verifique sua conexão com a internet.";
@@ -2797,15 +2963,28 @@ export default function App() {
   const signIn = signInWithGoogle;
 
   useEffect(() => {
-    if (view === 'usuarios' && isAdmin) {
+    if (effectiveView === 'usuarios' && isAdmin) {
       setIsLoadingUsers(true);
-      const unsubscribe = onSnapshot(collection(db, 'users'), (snapshot) => {
-        setAllUsers(snapshot.docs.map(doc => ({ id: doc.id, ...(doc.data() as Record<string, any>) })));
-        setIsLoadingUsers(false);
-      });
+      setUsersLoadError(null);
+      const unsubscribe = onSnapshot(
+        collection(db, 'users'),
+        (snapshot) => {
+          const list: any[] = snapshot.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, any>) }));
+          list.sort((a, b) => String(a.displayName || a.email || '').localeCompare(String(b.displayName || b.email || ''), 'pt-BR'));
+          setAllUsers(list);
+          setUsersLoadError(null);
+          setIsLoadingUsers(false);
+        },
+        (err) => {
+          console.error('Erro ao carregar lista de usuários:', err);
+          setUsersLoadError(err?.message || 'Não foi possível carregar os usuários.');
+          setIsLoadingUsers(false);
+          showToast('Erro ao carregar usuários: ' + (err?.message || 'verifique suas permissões'), 'error');
+        }
+      );
       return () => unsubscribe();
     }
-  }, [view, isAdmin]);
+  }, [effectiveView, isAdmin, usersReloadKey, showToast]);
 
   const [showCreateCorretorForm, setShowCreateCorretorForm] = useState(false);
   const [newCorretorName, setNewCorretorName] = useState('');
@@ -2833,7 +3012,7 @@ export default function App() {
     try {
       const created = await createManagedUserAccount(emailTrimmed, newCorretorPassword, nameTrimmed);
       await setDoc(doc(db, 'users', created.uid), {
-        email: created.email,
+        email: created.email.trim().toLowerCase(),
         displayName: nameTrimmed,
         corretorName: nameTrimmed,
         photoURL: '',
@@ -3010,7 +3189,7 @@ export default function App() {
     const isActuallyAdmin = userRole === 'admin' || user?.email?.toLowerCase() === 'propostasrej@gmail.com';
     const isActuallyCorretor = userRole === 'corretor';
     
-    let q;
+    let q: ReturnType<typeof query>;
     if (isActuallyAdmin || isReadOnly || isActuallyCorretor) {
       q = query(collection(db, path), orderBy('created_at', 'desc'));
     } else if (user) {
@@ -3031,9 +3210,18 @@ export default function App() {
       setSavedExtractions(data);
       setIsLoadingDashboard(false);
       setLastSync(new Date());
-    }, (err) => {
+    }, (err: any) => {
       if (!isReadOnly) {
-        handleFirestoreError(err, OperationType.LIST, path);
+        if (err?.code === 'permission-denied') {
+          try {
+            handleFirestoreError(err, OperationType.LIST, path);
+          } catch {
+            // Surface permission error in console and via toast without crashing the app
+          }
+          showToast('Sem permissão para listar propostas. Verifique seu perfil de acesso.', 'error');
+        } else {
+          console.warn('Erro temporário ao observar propostas:', err?.message || err);
+        }
       }
       setIsLoadingDashboard(false);
     });
@@ -3066,6 +3254,7 @@ export default function App() {
     } catch (err: any) {
       if (!isReadOnly) {
         handleFirestoreError(err, OperationType.LIST, path);
+        showToast('Erro ao carregar propostas. Verifique sua conexão ou permissões.', 'error');
       }
       return null;
     } finally {
@@ -3073,14 +3262,14 @@ export default function App() {
     }
   };
 
-  const defaultCommissionedParties = [
-    { role: 'Corretor', name: '', percentage: 2.50, taxaPremio: 0, deduction: 0 },
-    { role: 'Gerente', name: '', percentage: 0.50, taxaPremio: 0, deduction: 0 },
-    { role: 'Diretor de Vendas', name: '', percentage: 0.20, taxaPremio: 0, deduction: 0 },
-    { role: 'Diretor Comercial 1', name: '', percentage: 0.40, taxaPremio: 0, deduction: 0 },
-    { role: 'Diretor Comercial 3', name: '', percentage: 0.40, taxaPremio: 0, deduction: 0 },
-    { role: 'Jurídico', name: '', percentage: 0.10, taxaPremio: 0, deduction: 0 },
-    { role: 'Imobiliária', name: '', percentage: 0.90, taxaPremio: 0, deduction: 0 },
+  const defaultCommissionedParties: CommissionedParty[] = [
+    { role: 'Corretor', name: '', percentage: 2.50, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Gerente', name: '', percentage: 0.50, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Diretor de Vendas', name: '', percentage: 0.20, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Diretor Comercial 1', name: '', percentage: 0.40, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Diretor Comercial 3', name: '', percentage: 0.40, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Jurídico', name: '', percentage: 0.10, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
+    { role: 'Imobiliária', name: '', percentage: 0.90, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 },
   ];
 
   const startNewExtraction = () => {
@@ -3155,6 +3344,7 @@ export default function App() {
       ));
     } catch (err: any) {
       handleFirestoreError(err, OperationType.UPDATE, path);
+      showToast('Erro ao atualizar status da proposta.', 'error');
     }
   };
 
@@ -3163,16 +3353,17 @@ export default function App() {
     const path = `entrada/${id}`;
     try {
       const docRef = doc(db, 'entrada', id);
-      await updateDoc(docRef, { 
+      await updateDoc(docRef, cleanUndefinedForFirestore({ 
         [field]: value,
         updated_at: new Date().toISOString()
-      });
+      }));
       
       setSavedExtractions(prev => prev.map(ext => 
         ext.id === id ? { ...ext, [field]: value, updated_at: new Date().toISOString() } : ext
       ));
     } catch (err: any) {
       handleFirestoreError(err, OperationType.UPDATE, path);
+      showToast('Erro ao atualizar campo da proposta.', 'error');
     }
   };
 
@@ -3193,6 +3384,7 @@ export default function App() {
       setIdToDelete(null);
     } catch (err: any) {
       handleFirestoreError(err, OperationType.DELETE, path);
+      showToast('Erro ao excluir proposta.', 'error');
     } finally {
       setIsDeleting(false);
     }
@@ -3491,11 +3683,11 @@ export default function App() {
 
     if ((result as any)?.id) {
       try {
-        updateDoc(doc(db, 'entrada', (result as any).id), {
+        updateDoc(doc(db, 'entrada', (result as any).id), cleanUndefinedForFirestore({
           payments: paymentsToUse,
           manual_waterfall: finalWaterfall,
           updated_at: new Date().toISOString()
-        }).catch(err => console.warn('Erro ao atualizar proposta no Firestore:', err));
+        })).catch(err => console.warn('Erro ao atualizar proposta no Firestore:', err));
       } catch (err) {
         console.warn('Erro ao atualizar proposta:', err);
       }
@@ -3509,6 +3701,159 @@ export default function App() {
       runSimulation();
     }
   }, [result, simulationResult, runSimulation]);
+
+  const getBaseVendaForProposal = (target: ExtractionResult | null = result): number => {
+    if (!target) return 0;
+    const pays = target.payments || [];
+    const sumExcluded = pays
+      .filter(p => isExcludedFromCommissionBase(p.tipo))
+      .reduce((acc, p) => acc + (p.valorTotal || 0), 0);
+    const sumAllParcelas = pays.reduce((acc, p) => acc + (p.valorTotal || 0), 0);
+    return Math.max(0, (sumAllParcelas > 0 ? sumAllParcelas : (target.valorTotalProposta || 0)) - sumExcluded);
+  };
+
+  const getPartyComissaoValor = (p: CommissionedParty, baseVenda: number): number => {
+    if (p.comissaoTipo === 'VALOR') return Number(p.comissaoValor) || 0;
+    return baseVenda > 0 ? Number(((baseVenda * ((Number(p.percentage) || 0) / 100))).toFixed(2)) : 0;
+  };
+
+  const getPartyPremioValor = (p: CommissionedParty, baseVenda: number): number => {
+    if (p.premioTipo === 'VALOR') return Number(p.premioValor) || 0;
+    return baseVenda > 0 ? Number(((baseVenda * ((Number(p.taxaPremio) || 0) / 100))).toFixed(2)) : 0;
+  };
+
+  const handlePartyComissaoChange = (idx: number, rawInput: string) => {
+    const baseVenda = getBaseVendaForProposal();
+    const val = rawInput === '' ? 0 : (parseFloat(rawInput) || 0);
+    const newParties = [...commissionedParties];
+    const current = { ...newParties[idx] };
+    const mode = current.comissaoTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+
+    if (mode === 'VALOR') {
+      current.comissaoTipo = 'VALOR';
+      current.comissaoValor = val;
+      current.percentage = baseVenda > 0 ? Number(((val / baseVenda) * 100).toFixed(12)) : 0;
+    } else {
+      current.comissaoTipo = 'PERCENTUAL';
+      current.percentage = val;
+      current.comissaoValor = baseVenda > 0 ? Number(((val / 100) * baseVenda).toFixed(2)) : 0;
+    }
+
+    newParties[idx] = current;
+    setCommissionedParties(newParties);
+    const sumRates = newParties.reduce((acc, cp) => acc + (Number(cp.percentage) || 0) + (Number(cp.taxaPremio) || 0), 0);
+    setPercentualComissao(Number(sumRates.toFixed(10)));
+  };
+
+  const handlePartyPremioChange = (idx: number, rawInput: string) => {
+    const baseVenda = getBaseVendaForProposal();
+    const val = rawInput === '' ? 0 : (parseFloat(rawInput) || 0);
+    const newParties = [...commissionedParties];
+    const current = { ...newParties[idx] };
+    const mode = current.premioTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+
+    if (mode === 'VALOR') {
+      current.premioTipo = 'VALOR';
+      current.premioValor = val;
+      current.taxaPremio = baseVenda > 0 ? Number(((val / baseVenda) * 100).toFixed(12)) : 0;
+    } else {
+      current.premioTipo = 'PERCENTUAL';
+      current.taxaPremio = val;
+      current.premioValor = baseVenda > 0 ? Number(((val / 100) * baseVenda).toFixed(2)) : 0;
+    }
+
+    newParties[idx] = current;
+    setCommissionedParties(newParties);
+    const sumRates = newParties.reduce((acc, cp) => acc + (Number(cp.percentage) || 0) + (Number(cp.taxaPremio) || 0), 0);
+    setPercentualComissao(Number(sumRates.toFixed(10)));
+  };
+
+  const handleSwitchPartyMode = (idx: number, field: 'comissao' | 'premio', nextMode: 'PERCENTUAL' | 'VALOR') => {
+    const baseVenda = getBaseVendaForProposal();
+    const newParties = [...commissionedParties];
+    const current = { ...newParties[idx] };
+
+    if (field === 'comissao') {
+      const prevMode = current.comissaoTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+      if (prevMode === nextMode) return;
+      if (nextMode === 'VALOR') {
+        const valorEquiv = baseVenda > 0
+          ? Number((((Number(current.percentage) || 0) / 100) * baseVenda).toFixed(2))
+          : (Number(current.comissaoValor) || 0);
+        current.comissaoTipo = 'VALOR';
+        current.comissaoValor = valorEquiv;
+        if (baseVenda > 0) {
+          current.percentage = Number(((valorEquiv / baseVenda) * 100).toFixed(12));
+        }
+      } else {
+        const val = Number(current.comissaoValor) || 0;
+        current.comissaoTipo = 'PERCENTUAL';
+        current.percentage = baseVenda > 0
+          ? Number(((val / baseVenda) * 100).toFixed(6))
+          : (Number(current.percentage) || 0);
+      }
+    } else {
+      const prevMode = current.premioTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+      if (prevMode === nextMode) return;
+      if (nextMode === 'VALOR') {
+        const valorEquiv = baseVenda > 0
+          ? Number((((Number(current.taxaPremio) || 0) / 100) * baseVenda).toFixed(2))
+          : (Number(current.premioValor) || 0);
+        current.premioTipo = 'VALOR';
+        current.premioValor = valorEquiv;
+        if (baseVenda > 0) {
+          current.taxaPremio = Number(((valorEquiv / baseVenda) * 100).toFixed(12));
+        }
+      } else {
+        const val = Number(current.premioValor) || 0;
+        current.premioTipo = 'PERCENTUAL';
+        current.taxaPremio = baseVenda > 0
+          ? Number(((val / baseVenda) * 100).toFixed(6))
+          : (Number(current.taxaPremio) || 0);
+      }
+    }
+
+    newParties[idx] = current;
+    setCommissionedParties(newParties);
+    const sumRates = newParties.reduce((acc, cp) => acc + (Number(cp.percentage) || 0) + (Number(cp.taxaPremio) || 0), 0);
+    setPercentualComissao(Number(sumRates.toFixed(10)));
+  };
+
+  // Keep derived % synced for VALOR-mode participants when proposal VGV/payments change
+  useEffect(() => {
+    if (!result) return;
+    const baseVenda = getBaseVendaForProposal(result);
+    if (baseVenda <= 0) return;
+
+    const hasValorParty = commissionedParties.some(p => p.comissaoTipo === 'VALOR' || p.premioTipo === 'VALOR');
+    if (!hasValorParty) return;
+
+    let changed = false;
+    const synced = commissionedParties.map(p => {
+      let nextP = p;
+      if (p.comissaoTipo === 'VALOR') {
+        const expectedPerc = Number((((Number(p.comissaoValor) || 0) / baseVenda) * 100).toFixed(12));
+        if (Math.abs((Number(p.percentage) || 0) - expectedPerc) > 0.000001) {
+          nextP = { ...nextP, percentage: expectedPerc };
+          changed = true;
+        }
+      }
+      if (p.premioTipo === 'VALOR') {
+        const expectedPremio = Number((((Number(p.premioValor) || 0) / baseVenda) * 100).toFixed(12));
+        if (Math.abs((Number(p.taxaPremio) || 0) - expectedPremio) > 0.000001) {
+          nextP = { ...nextP, taxaPremio: expectedPremio };
+          changed = true;
+        }
+      }
+      return nextP;
+    });
+
+    if (changed) {
+      setCommissionedParties(synced);
+      const sumRates = synced.reduce((acc, cp) => acc + (Number(cp.percentage) || 0) + (Number(cp.taxaPremio) || 0), 0);
+      setPercentualComissao(Number(sumRates.toFixed(10)));
+    }
+  }, [result?.valorTotalProposta, result?.payments]);
 
   // Synchronize commissionedParties with selected Empreendimento's model rateio template ONLY for new/unsaved proposals without custom data
   useEffect(() => {
@@ -3529,20 +3874,43 @@ export default function App() {
       e => e.nome?.toLowerCase().trim() === result.property.empreendimento?.toLowerCase().trim()
     );
     if (currentEmp && currentEmp.modelo_rateio && currentEmp.modelo_rateio.length > 0) {
-      const mappedParties = currentEmp.modelo_rateio.map(item => ({
-        role: item.cargo,
-        name: item.nome || '',
-        percentage: item.taxa_comissao,
-        taxaPremio: item.taxa_premio || 0,
-        deduction: 0
-      }));
+      const baseVenda = getBaseVendaForProposal(result);
+      const mappedParties: CommissionedParty[] = currentEmp.modelo_rateio.map(item => {
+        const cTipo: 'PERCENTUAL' | 'VALOR' = item.comissao_tipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+        const cValor = Number(item.valor_comissao) || 0;
+        const cPerc = cTipo === 'VALOR'
+          ? (baseVenda > 0 ? Number(((cValor / baseVenda) * 100).toFixed(12)) : 0)
+          : (Number(item.taxa_comissao) || 0);
+
+        const pTipo: 'PERCENTUAL' | 'VALOR' = item.premio_tipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+        const pValor = Number(item.valor_premio) || 0;
+        const pPerc = pTipo === 'VALOR'
+          ? (baseVenda > 0 ? Number(((pValor / baseVenda) * 100).toFixed(12)) : 0)
+          : (Number(item.taxa_premio) || 0);
+
+        return {
+          role: item.cargo,
+          name: item.nome || '',
+          percentage: cPerc,
+          comissaoTipo: cTipo,
+          comissaoValor: cTipo === 'VALOR' ? cValor : 0,
+          taxaPremio: pPerc,
+          premioTipo: pTipo,
+          premioValor: pTipo === 'VALOR' ? pValor : 0,
+          deduction: 0
+        };
+      });
       
       const isDifferent = JSON.stringify(mappedParties) !== JSON.stringify(
         commissionedParties.map(p => ({
           role: p.role,
           name: p.name || '',
           percentage: p.percentage,
-          taxaPremio: (p as any).taxaPremio || 0,
+          comissaoTipo: p.comissaoTipo || 'PERCENTUAL',
+          comissaoValor: p.comissaoValor || 0,
+          taxaPremio: p.taxaPremio || 0,
+          premioTipo: p.premioTipo || 'PERCENTUAL',
+          premioValor: p.premioValor || 0,
           deduction: 0
         }))
       );
@@ -3553,6 +3921,141 @@ export default function App() {
       }
     }
   }, [result?.property?.empreendimento, empreendimentos, result?.id]);
+
+  const handleSyncWithEmpreendimento = useCallback(async () => {
+    if (!result) return;
+    const empName = result.property?.empreendimento?.trim();
+    if (!empName) {
+      showToast('Informe ou selecione um empreendimento na proposta antes de sincronizar.', 'info');
+      return;
+    }
+
+    const currentEmp = empreendimentos.find(
+      e => e.nome?.toLowerCase().trim() === empName.toLowerCase()
+    );
+    if (!currentEmp) {
+      showToast(`Empreendimento "${empName}" não encontrado no cadastro.`, 'error');
+      return;
+    }
+
+    const modelo = currentEmp.modelo_rateio || [];
+    if (modelo.length === 0) {
+      showToast(`O empreendimento "${currentEmp.nome}" não possui taxas e cargos configurados no cadastro.`, 'info');
+      return;
+    }
+
+    const baseVenda = getBaseVendaForProposal(result);
+    const normalizeRoleKey = (role?: string) =>
+      String(role || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .trim();
+
+    const existingPool = [...commissionedParties];
+
+    const mappedParties: CommissionedParty[] = modelo.map(item => {
+      const targetRoleKey = normalizeRoleKey(item.cargo);
+      const matchIdx = existingPool.findIndex(ep => normalizeRoleKey(ep.role) === targetRoleKey);
+      const existingMatch = matchIdx !== -1 ? existingPool.splice(matchIdx, 1)[0] : undefined;
+
+      const cTipo: 'PERCENTUAL' | 'VALOR' = item.comissao_tipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+      const cValor = Number(item.valor_comissao) || 0;
+      const cPerc = cTipo === 'VALOR'
+        ? (baseVenda > 0 ? Number(((cValor / baseVenda) * 100).toFixed(12)) : 0)
+        : (Number(item.taxa_comissao) || 0);
+
+      const pTipo: 'PERCENTUAL' | 'VALOR' = item.premio_tipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+      const pValor = Number(item.valor_premio) || 0;
+      const pPerc = pTipo === 'VALOR'
+        ? (baseVenda > 0 ? Number(((pValor / baseVenda) * 100).toFixed(12)) : 0)
+        : (Number(item.taxa_premio) || 0);
+
+      return {
+        role: item.cargo,
+        name: (item.nome && item.nome.trim() !== '') ? item.nome : (existingMatch?.name || ''),
+        percentage: cPerc,
+        comissaoTipo: cTipo,
+        comissaoValor: cTipo === 'VALOR' ? cValor : 0,
+        taxaPremio: pPerc,
+        premioTipo: pTipo,
+        premioValor: pTipo === 'VALOR' ? pValor : 0,
+        deduction: existingMatch?.deduction || 0,
+        hideAndSum: !!existingMatch?.hideAndSum
+      };
+    });
+
+    const sumRates = Number(
+      mappedParties.reduce((acc, p) => acc + (Number(p.percentage) || 0) + (Number(p.taxaPremio) || 0), 0).toFixed(10)
+    );
+
+    let sim = processarProposta(
+      result.payments || [],
+      sumRates,
+      currentEmp.regras_comissao,
+      installmentConfigs,
+      result.forma_pagamento_comissao,
+      result.valorTotalProposta
+    );
+
+    const waterfall = calcularRateioCascata(
+      baseVenda,
+      sumRates,
+      sim.fluxo,
+      result.forma_pagamento_comissao,
+      mappedParties,
+      currentEmp.regras_comissao
+    );
+
+    if (waterfall && waterfall.detalhesParcelas && waterfall.detalhesParcelas.length > 0) {
+      const fluxoDeducao = aplicarDeducaoRateioAoFluxo(sim.fluxo, waterfall.detalhesParcelas, result.forma_pagamento_comissao);
+      sim = {
+        ...sim,
+        fluxo: fluxoDeducao,
+        condicaoPreco: extrairCondicaoPagamentoDoFluxo(fluxoDeducao, 'preco'),
+        condicaoComissao: extrairCondicaoComissaoAplicada(fluxoDeducao, waterfall.detalhesParcelas, result.forma_pagamento_comissao)
+      };
+    }
+
+    setIsManualRateio(false);
+    setIsEditingRateio(false);
+    setCommissionedParties(mappedParties);
+    setPercentualComissao(sumRates);
+    setSimulationResult(sim);
+    setWaterfallResult(waterfall);
+    setResult(prev => prev ? {
+      ...prev,
+      commissionedParties: mappedParties,
+      commissioned_parties: mappedParties,
+      percentualComissao: sumRates,
+      manual_waterfall: waterfall,
+      simulationResult: sim,
+      condicaoPreco: sim.condicaoPreco,
+      condicaoComissao: sim.condicaoComissao,
+      valorTotalComissao: waterfall.comissaoTotal
+    } as any : null);
+
+    if (result.id && user && !isCorretor) {
+      try {
+        await updateDoc(doc(db, 'entrada', result.id), cleanUndefinedForFirestore({
+          commissioned_parties: mappedParties,
+          commissionedParties: mappedParties,
+          percentualComissao: sumRates,
+          valorTotalComissao: waterfall.comissaoTotal,
+          baseCalculoComissao: baseVenda,
+          manual_waterfall: waterfall,
+          simulationResult: sim,
+          condicaoPreco: sim.condicaoPreco || null,
+          condicaoComissao: sim.condicaoComissao || null,
+          updated_at: new Date().toISOString()
+        }));
+      } catch (err) {
+        console.warn('Erro ao sincronizar taxas e cargos do empreendimento no banco:', err);
+      }
+    }
+
+    showToast(`Taxas e cargos sincronizados com "${currentEmp.nome}" (${sumRates.toFixed(2)}%)!`, 'success');
+  }, [result, empreendimentos, commissionedParties, installmentConfigs, user, isCorretor, showToast]);
 
   // Automatically recalculate waterfall and simulation when commissionedParties, percentualComissao, or proposal data changes
   useEffect(() => {
@@ -3903,7 +4406,7 @@ export default function App() {
       await extractDataFromFiles([fileObj]);
     } catch (error: any) {
       console.error('Erro ao processar arquivo da fila:', error);
-      alert(error.message || 'Erro ao baixar o arquivo para processamento.');
+      showToast(error.message || 'Erro ao baixar o arquivo para processamento.', 'error');
     } finally {
       setIsProcessing(false);
     }
@@ -3923,12 +4426,12 @@ export default function App() {
       }
 
       // Validar formatos suportados para evitar erros desnecessários no servidor Gemini
-      const supportedExtensions = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'txt'];
+      const supportedExtensions = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'txt', 'docx', 'doc'];
       for (const file of filesToProcess) {
         const ext = file.name.split('.').pop()?.toLowerCase() || '';
         // Admite arquivos sem extensão, mas se tiver, valida
         if (ext && !supportedExtensions.includes(ext)) {
-          throw new Error(`O formato do arquivo "${file.name}" (.${ext.toUpperCase()}) não é suportado pelo analisador de IA. Por favor, envie arquivos em formato PDF ou Imagem (PNG, JPG, WEBP).`);
+          throw new Error(`O formato do arquivo "${file.name}" (.${ext.toUpperCase()}) não é suportado pelo analisador de IA. Por favor, envie arquivos em formato PDF, Word (.DOCX) ou Imagem (PNG, JPG, WEBP).`);
         }
       }
 
@@ -3948,6 +4451,37 @@ export default function App() {
           ext === 'png'
         ) {
           pdfDocsToMerge.push(file);
+        } else if (ext === 'docx' || ext === 'doc') {
+          try {
+            const arrayBuffer = await file.arrayBuffer();
+            const mammothRes = await mammoth.extractRawText({ arrayBuffer });
+            const textContent = mammothRes.value || '';
+            const textBlob = new Blob([textContent], { type: 'text/plain;charset=utf-8' });
+            const reader = new FileReader();
+            const textBase64 = await new Promise<string>((resolve) => {
+              const r = new FileReader();
+              r.onloadend = () => {
+                const resStr = r.result as string;
+                resolve(resStr.split(',')[1] || '');
+              };
+              r.readAsDataURL(textBlob);
+            });
+            alternateParts.push({
+              inlineData: {
+                data: textBase64,
+                mimeType: 'text/plain'
+              }
+            });
+          } catch (docxErr) {
+            console.warn("[Extraction] Falha ao extrair texto do docx com mammoth, enviando como binário:", docxErr);
+            const base64 = await fileToBase64(file);
+            alternateParts.push({
+              inlineData: {
+                data: base64,
+                mimeType: file.type || 'application/octet-stream'
+              }
+            });
+          }
         } else {
           // Send exotic/non-mergeable or unsupported formats as separate parts directly
           const base64 = await fileToBase64(file);
@@ -4561,7 +5095,7 @@ export default function App() {
       showToast('Você só tem permissão para visualizar propostas e vendas no seu nome.', 'error');
       return;
     }
-    const loadedParties = (ext.commissioned_parties && ext.commissioned_parties.length > 0)
+    const rawLoadedParties = (ext.commissioned_parties && ext.commissioned_parties.length > 0)
       ? ext.commissioned_parties
       : ((ext as any).commissionedParties && (ext as any).commissionedParties.length > 0)
         ? (ext as any).commissionedParties
@@ -4570,11 +5104,45 @@ export default function App() {
               role: p.role || '',
               name: p.name || '',
               percentage: Number(p.percentage ?? p.taxa ?? 0),
+              comissaoTipo: p.comissaoTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL',
+              comissaoValor: Number(p.comissaoValor ?? 0),
               taxaPremio: Number(p.taxaPremio ?? p.taxa_premio ?? 0),
+              premioTipo: p.premioTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL',
+              premioValor: Number(p.premioValor ?? 0),
               deduction: Number(p.percentageOnInstallment ?? p.deduction ?? 0),
               hideAndSum: !!p.hideAndSum
             }))
           : [];
+
+    const sumExcludedExt = (ext.payments || [])
+      .filter(p => isExcludedFromCommissionBase(p.tipo))
+      .reduce((acc, p) => acc + (p.valorTotal || 0), 0);
+    const sumAllExt = (ext.payments || []).reduce((acc, p) => acc + (p.valorTotal || 0), 0);
+    const baseVendaExt = Math.max(0, (sumAllExt > 0 ? sumAllExt : (ext.valorTotalProposta || 0)) - sumExcludedExt);
+
+    const loadedParties: CommissionedParty[] = rawLoadedParties.map((p: any) => {
+      const comissaoTipo: 'PERCENTUAL' | 'VALOR' = p.comissaoTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+      const comissaoValor = Number(p.comissaoValor) || 0;
+      const premioTipo: 'PERCENTUAL' | 'VALOR' = p.premioTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+      const premioValor = Number(p.premioValor) || 0;
+      return {
+        ...p,
+        role: p.role || '',
+        name: p.name || '',
+        comissaoTipo,
+        comissaoValor,
+        percentage: comissaoTipo === 'VALOR' && baseVendaExt > 0
+          ? Number(((comissaoValor / baseVendaExt) * 100).toFixed(12))
+          : (Number(p.percentage) || 0),
+        premioTipo,
+        premioValor,
+        taxaPremio: premioTipo === 'VALOR' && baseVendaExt > 0
+          ? Number(((premioValor / baseVendaExt) * 100).toFixed(12))
+          : (Number(p.taxaPremio ?? p.taxa_premio) || 0),
+        deduction: Number(p.deduction) || 0,
+        hideAndSum: !!p.hideAndSum,
+      };
+    });
 
     const sumPartiesRates = loadedParties.reduce((acc: number, p: any) => acc + (Number(p.percentage) || 0) + (Number(p.taxaPremio) || 0), 0);
     const loadedPerc = (ext as any).percentualComissao 
@@ -5133,8 +5701,16 @@ export default function App() {
         ...(doc.data() as Record<string, any>)
       })) as Empreendimento[];
       setEmpreendimentos(data);
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+    }, (error: any) => {
+      if (error?.code === 'permission-denied') {
+        try {
+          handleFirestoreError(error, OperationType.LIST, path);
+        } catch {
+          // Surface permission context in console without uncaught async crash
+        }
+      } else {
+        console.warn('Erro temporário ao carregar empreendimentos:', error?.message || error);
+      }
     });
 
     return () => unsubscribe();
@@ -5215,7 +5791,7 @@ export default function App() {
       ...prev,
       modelo_rateio: [
         ...(prev.modelo_rateio || []),
-        { cargo: '', taxa_comissao: 0, taxa_premio: 0, nome: '' }
+        { cargo: '', taxa_comissao: 0, comissao_tipo: 'PERCENTUAL', valor_comissao: 0, taxa_premio: 0, premio_tipo: 'PERCENTUAL', valor_premio: 0, nome: '' }
       ]
     }));
   };
@@ -5246,19 +5822,19 @@ export default function App() {
     setIsLoadingEmpreendimentos(true);
     const path = 'empreendimentos';
     try {
-      const data = {
+      const data = cleanUndefinedForFirestore({
         ...empreendimentoForm,
         uid: user.uid,
         updated_at: new Date().toISOString()
-      };
+      });
 
       if (editingEmpreendimento) {
         await updateDoc(doc(db, path, editingEmpreendimento.id), data);
       } else {
-        await addDoc(collection(db, path), {
+        await addDoc(collection(db, path), cleanUndefinedForFirestore({
           ...data,
           created_at: new Date().toISOString()
-        });
+        }));
       }
 
       setShowEmpreendimentoModal(false);
@@ -5275,21 +5851,45 @@ export default function App() {
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
+      showToast('Erro ao salvar empreendimento.', 'error');
     } finally {
       setIsLoadingEmpreendimentos(false);
     }
   };
 
-  const deleteEmpreendimento = async (id: string) => {
-    if (!window.confirm('Tem certeza que deseja excluir este empreendimento?')) return;
-    
+  const deleteEmpreendimento = (empOrId: Empreendimento | string) => {
+    const target = typeof empOrId === 'string'
+      ? empreendimentos.find(e => e.id === empOrId) || ({ id: empOrId, nome: 'este empreendimento' } as Empreendimento)
+      : empOrId;
+    if (!target?.id) return;
+    setEmpreendimentoToDelete(target);
+  };
+
+  const confirmDeleteEmpreendimento = async () => {
+    if (!empreendimentoToDelete?.id) return;
+
+    setIsDeletingEmpreendimento(true);
     setIsLoadingEmpreendimentos(true);
     const path = 'empreendimentos';
     try {
-      await deleteDoc(doc(db, path, id));
-    } catch (error) {
+      await deleteDoc(doc(db, path, empreendimentoToDelete.id));
+      if (editingEmpreendimento?.id === empreendimentoToDelete.id) {
+        setShowEmpreendimentoModal(false);
+        setEditingEmpreendimento(null);
+      }
+      setEmpreendimentoToDelete(null);
+      showToast('Empreendimento excluído com sucesso!', 'success');
+    } catch (error: any) {
       handleFirestoreError(error, OperationType.DELETE, path);
+      const isPermDenied = error?.code === 'permission-denied' || /permission/i.test(error?.message || '');
+      showToast(
+        isPermDenied
+          ? 'Sem permissão para excluir empreendimento. Apenas administradores podem excluir.'
+          : 'Erro ao excluir empreendimento.',
+        'error'
+      );
     } finally {
+      setIsDeletingEmpreendimento(false);
       setIsLoadingEmpreendimentos(false);
     }
   };
@@ -5328,25 +5928,26 @@ export default function App() {
     setIsSavingSettings(true);
     const path = 'configuracoes_parcelas';
     try {
-      const data = {
+      const data = cleanUndefinedForFirestore({
         descricao: editingConfig.descricao,
         periodicidade: editingConfig.periodicidade || 1,
         updated_at: new Date().toISOString()
-      };
+      });
 
       if (editingConfig.id) {
         await updateDoc(doc(db, path, editingConfig.id), data);
       } else {
-        await addDoc(collection(db, path), {
+        await addDoc(collection(db, path), cleanUndefinedForFirestore({
           ...data,
           uid: user.uid,
           created_at: new Date().toISOString()
-        });
+        }));
       }
       setEditingConfig(null);
     } catch (error) {
       console.error(error);
       handleFirestoreError(error, OperationType.WRITE, path);
+      showToast('Erro ao salvar configuração de parcela.', 'error');
     } finally {
       setIsSavingSettings(false);
     }
@@ -5359,6 +5960,7 @@ export default function App() {
       await deleteDoc(doc(db, path, id));
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, path);
+      showToast('Erro ao excluir configuração de parcela.', 'error');
     }
   };
 
@@ -5402,7 +6004,7 @@ export default function App() {
     setIsSavingCargo(true);
     const path = 'cargos';
     try {
-      const data = {
+      const data = cleanUndefinedForFirestore({
         nome: cargoForm.nome,
         apelido: cargoForm.apelido,
         creci: cargoForm.creci,
@@ -5415,17 +6017,17 @@ export default function App() {
         pix: cargoForm.pix,
         asaasWalletId: cargoForm.asaasWalletId,
         updated_at: new Date().toISOString()
-      };
+      });
 
       if (editingCargo?.id) {
         await updateDoc(doc(db, path, editingCargo.id), data);
         showToast('Cargo/Participante atualizado com sucesso!', 'success');
       } else {
-        await addDoc(collection(db, path), {
+        await addDoc(collection(db, path), cleanUndefinedForFirestore({
           ...data,
           uid: user.uid,
           created_at: new Date().toISOString()
-        });
+        }));
         showToast('Cargo/Participante criado com sucesso!', 'success');
       }
       setShowCargoModal(false);
@@ -5433,6 +6035,7 @@ export default function App() {
     } catch (error) {
       console.error(error);
       handleFirestoreError(error, OperationType.WRITE, path);
+      showToast('Erro ao salvar Cargo/Participante.', 'error');
     } finally {
       setIsSavingCargo(false);
     }
@@ -5447,6 +6050,7 @@ export default function App() {
     } catch (error) {
       console.error(error);
       handleFirestoreError(error, OperationType.DELETE, path);
+      showToast('Erro ao excluir Cargo/Participante.', 'error');
     }
   };
 
@@ -5845,11 +6449,11 @@ export default function App() {
         throw new Error(err.error || 'Erro ao enviar para AppSheet');
       }
       
-      alert('Sincronizado com AppSheet com sucesso!');
+      showToast('Sincronizado com AppSheet com sucesso!', 'success');
       return true;
     } catch (error: any) {
       console.error("AppSheet Sync Error:", error);
-      alert(`Erro ao sincronizar com AppSheet: ${error.message}`);
+      showToast(`Erro ao sincronizar com AppSheet: ${error.message}`, 'error');
       return false;
     } finally {
       setIsSyncingAppSheet(false);
@@ -5999,7 +6603,7 @@ export default function App() {
         };
       });
 
-      let existingId = localStorage.getItem('dashboard_spreadsheet_id');
+      let existingId: string | null = safeStorageGet('dashboard_spreadsheet_id') || null;
       const settingsRef = doc(db, 'user_settings', user.uid);
       const settingsSnap = await getDoc(settingsRef);
       if (settingsSnap.exists()) {
@@ -6019,7 +6623,7 @@ export default function App() {
 
       if (spreadsheetId && spreadsheetId !== existingId) {
         await setDoc(settingsRef, { dashboard_spreadsheet_id: spreadsheetId }, { merge: true });
-        localStorage.setItem('dashboard_spreadsheet_id', spreadsheetId);
+        safeStorageSet('dashboard_spreadsheet_id', spreadsheetId);
       }
       setNeedsGoogleAuth(false);
     } catch (error: any) {
@@ -6075,9 +6679,13 @@ export default function App() {
         role: p.role || '',
         name: p.name || '',
         percentage: Number(p.percentage) || 0,
-        taxaPremio: Number((p as any).taxaPremio) || 0,
+        comissaoTipo: p.comissaoTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL',
+        comissaoValor: Number(p.comissaoValor) || 0,
+        taxaPremio: Number(p.taxaPremio) || 0,
+        premioTipo: p.premioTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL',
+        premioValor: Number(p.premioValor) || 0,
         deduction: Number(p.deduction) || 0,
-        hideAndSum: !!(p as any).hideAndSum
+        hideAndSum: !!p.hideAndSum
       }));
 
       const effectivePercComissao = Number(percentualComissao) || 0;
@@ -6160,9 +6768,10 @@ export default function App() {
         }
       });
 
+      const safeData = cleanUndefinedForFirestore(data);
       let savedDocId = result.id;
       if (result.id) {
-        await updateDoc(doc(db, path, result.id), data);
+        await updateDoc(doc(db, path, result.id), safeData);
         setResult(prev => prev ? {
           ...prev,
           commissioned_parties: sanitizedParties,
@@ -6171,11 +6780,11 @@ export default function App() {
           manual_waterfall: effectiveWaterfall
         } : null);
       } else {
-        const docRef = await addDoc(collection(db, path), {
-          ...data,
+        const docRef = await addDoc(collection(db, path), cleanUndefinedForFirestore({
+          ...safeData,
           status: 'na fila',
           created_at: new Date().toISOString()
-        });
+        }));
         savedDocId = docRef.id;
         // Update local state with new ID
         setResult(prev => prev ? {
@@ -6212,6 +6821,8 @@ export default function App() {
       }
     } catch (err: any) {
       handleFirestoreError(err, result.id ? OperationType.UPDATE : OperationType.CREATE, path);
+      setSaveStatus('error');
+      showToast('Erro ao salvar proposta no banco de dados. Tente novamente.', 'error');
     } finally {
       setIsSaving(false);
     }
@@ -6275,6 +6886,276 @@ export default function App() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+  };
+
+  const buildCommercialProposalJsonPayload = (source: any, isLiveResult = false) => {
+    const customers = ((source.customers && source.customers.length > 0 ? source.customers : [(source as any).customer]).filter(Boolean)).map((c: any) => ({
+      nome: c?.nome || '',
+      cpf: c?.cpf || '',
+      telefone: c?.telefone || '',
+      email: c?.email || '',
+      dataNascimento: c?.dataNascimento || '',
+      rgNumero: c?.rgNumero || '',
+      rgOrgao: c?.rgOrgao || '',
+      rgDataExpedicao: c?.rgDataExpedicao || '',
+      estadoCivil: c?.estadoCivil || '',
+      profissao: c?.profissao || '',
+      naturalidade: c?.naturalidade || '',
+      nacionalidade: c?.nacionalidade || '',
+      address: c?.address || source.address || undefined
+    }));
+
+    const payments = (source.payments || []).map((p: any) => {
+      const item: Record<string, any> = {
+        quantidade: Number(p.quantidade) || 1,
+        tipo: p.tipo || '',
+        valorUnitario: Number(p.valorUnitario) || 0,
+        vencimento: p.vencimento || '',
+        valorTotal: Number(p.valorTotal) || 0
+      };
+      if (p.deducao !== undefined && p.deducao !== null && p.deducao !== '') {
+        item.deducao = Number(p.deducao) || 0;
+      }
+      if (p.tipoDeducao) {
+        item.tipoDeducao = p.tipoDeducao;
+      }
+      return item;
+    });
+
+    const sumPayments = payments.reduce((acc: number, p: any) => acc + (Number(p.valorTotal) || 0), 0);
+    const activeSim = isLiveResult ? simulationResult : (source.simulationResult || null);
+    const activeWaterfall = isLiveResult ? waterfallResult : (source.manual_waterfall || null);
+    const activeParties = isLiveResult ? commissionedParties : (source.commissioned_parties || source.commissionedParties || []);
+    const activePerc = isLiveResult ? percentualComissao : (source.percentualComissao ?? 0);
+
+    return cleanUndefinedForFirestore({
+      ...(source.id ? { id: source.id } : {}),
+      gerado_em: new Date().toISOString(),
+      property: {
+        empreendimento: source.property?.empreendimento || '',
+        unidade: source.property?.unidade || '',
+        torre: source.property?.torre || '',
+        cidade: source.property?.cidade || source.address?.cidade || '',
+        estado: source.property?.estado || source.address?.estado || '',
+        endereco: source.property?.endereco || ''
+      },
+      customers,
+      address: source.address || customers[0]?.address || {},
+      salesTeam: source.salesTeam || source.sales_team || {},
+      payments,
+      valorTotalProposta: Number(source.valorTotalProposta) > 0 ? Number(source.valorTotalProposta) : Number(sumPayments.toFixed(2)),
+      valorEntrada: Number(source.valorEntrada) || 0,
+      percentualComissao: Number(activePerc) || 0,
+      forma_pagamento_comissao: source.forma_pagamento_comissao || 'PAGADORIA',
+      tipo_minuta_corretagem: source.tipo_minuta_corretagem || (source.forma_pagamento_comissao === 'NF/REPASSE' ? 'NF_REPASSE' : 'PADRAO'),
+      status: {
+        proposta_status: source.proposta_status || 'AGUARDANDO APROVAÇÃO',
+        cvc_status: source.cvc_status || 'PENDENTE',
+        corretagem_status: source.corretagem_status || 'PENDENTE'
+      },
+      ...(activeSim ? {
+        condicaoPreco: activeSim.condicaoPreco || [],
+        condicaoComissao: activeSim.condicaoComissao || []
+      } : {}),
+      ...(activeParties.length > 0 ? { commissionedParties: activeParties } : {}),
+      ...(activeWaterfall ? { rateio: activeWaterfall } : {}),
+      documents: source.documents || [],
+      informacoes_adicionais: source.informacoes_adicionais || ''
+    });
+  };
+
+  const handleOpenProposalJsonModal = (source?: any, isLiveResult = false) => {
+    const target = source || result;
+    if (!target) {
+      showToast('Nenhuma proposta carregada para gerar o JSON.', 'error');
+      return;
+    }
+    const payload = buildCommercialProposalJsonPayload(target, source ? isLiveResult : true);
+    const jsonText = JSON.stringify(payload, null, 2);
+    const empSlug = (target.property?.empreendimento || 'proposta').toLowerCase().replace(/[^a-z0-9]+/gi, '_').replace(/^_|_$/g, '');
+    const unitSlug = (target.property?.unidade || 'comercial').toLowerCase().replace(/[^a-z0-9]+/gi, '_').replace(/^_|_$/g, '');
+    setProposalJsonModal({
+      title: `JSON da Proposta Comercial (${target.property?.empreendimento || 'Proposta'}${target.property?.unidade ? ` - ${target.property.unidade}` : ''})`,
+      subtitle: `${(target.payments || []).length} série(s) de pagamento · VGV ${(payload.valorTotalProposta || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}`,
+      fileName: `proposta_comercial_${empSlug}_${unitSlug}.json`,
+      jsonText
+    });
+  };
+
+  const fileToDataUrl = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const [isSendingSecvendas, setIsSendingSecvendas] = useState(false);
+
+  const handleSendToSecvendasRej = async (targetSource?: any) => {
+    const target = targetSource || result;
+    if (!target) {
+      showToast('Nenhuma proposta selecionada para enviar à Secvendas ReJ.', 'error');
+      return;
+    }
+    setIsSendingSecvendas(true);
+    try {
+      const propostaPayload = buildCommercialProposalJsonPayload(target, !targetSource);
+      const fichaPayload = {
+        customers: target.customers || [],
+        address: target.address || {},
+        property: target.property || {},
+        salesTeam: target.salesTeam || target.sales_team || {},
+        informacoes_adicionais: target.informacoes_adicionais || ''
+      };
+
+      const documentosPayload: Array<{ id: string; nome: string; tipo: string; mimeType: string; dataUrl: string }> = [];
+      for (const d of docs) {
+        if (d.file) {
+          try {
+            const dataUrl = await fileToDataUrl(d.file);
+            documentosPayload.push({
+              id: d.id,
+              nome: d.file.name,
+              tipo: d.name,
+              mimeType: d.file.type || 'application/octet-stream',
+              dataUrl
+            });
+          } catch {}
+        }
+      }
+
+      let idToken = '';
+      if (user) {
+        try {
+          idToken = await user.getIdToken();
+        } catch {}
+      }
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json'
+      };
+      if (idToken) {
+        headers['Authorization'] = `Bearer ${idToken}`;
+      }
+
+      // Try sending via server proxy POST /api/secvendas/enviar (or direct local /api/proposta-documentos)
+      let res = await fetch('/api/secvendas/enviar', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          proposta: propostaPayload,
+          ficha: fichaPayload,
+          documentos: documentosPayload
+        })
+      });
+
+      if (!res.ok && res.status === 400) {
+        // Fallback to direct local storage endpoint /api/proposta-documentos if external URL not set
+        res = await fetch('/api/proposta-documentos', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            id: target.id || `prop-${Date.now()}`,
+            proposta: propostaPayload,
+            ficha: fichaPayload,
+            documentos: documentosPayload
+          })
+        });
+      }
+
+      const data = await res.json();
+      if (res.ok && data.success) {
+        showToast('Proposta e documentos transmitidos com sucesso para a Secvendas ReJ!', 'success');
+        await fetchWebhookProposals();
+      } else {
+        showToast(data.error || 'Falha ao enviar para Secvendas ReJ.', 'error');
+      }
+    } catch (err: any) {
+      showToast('Erro de conexão ao enviar para Secvendas ReJ: ' + err.message, 'error');
+    } finally {
+      setIsSendingSecvendas(false);
+    }
+  };
+
+  const handleDownloadProposalJsonFile = (jsonText: string, fileName: string) => {
+    const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    showToast(`Arquivo "${fileName}" baixado com sucesso!`, 'success');
+  };
+
+  const renderProposalJsonModal = () => {
+    if (!proposalJsonModal) return null;
+
+    return (
+      <div className="fixed inset-0 z-[135] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
+        <motion.div
+          initial={{ opacity: 0, scale: 0.95, y: 15 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          className="bg-white rounded-3xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[85vh] border border-slate-100 font-sans"
+        >
+          <div className="p-5 border-b border-slate-100 flex items-center justify-between bg-slate-50 shrink-0">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-slate-900 text-emerald-400 flex items-center justify-center">
+                <Code className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">{proposalJsonModal.title}</h3>
+                <p className="text-[11px] text-slate-500">{proposalJsonModal.subtitle}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setProposalJsonModal(null)}
+              className="p-2 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-100 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="p-6 overflow-y-auto flex-1 bg-slate-950 text-emerald-400 font-mono text-xs leading-relaxed select-all">
+            <pre className="whitespace-pre-wrap">{proposalJsonModal.jsonText}</pre>
+          </div>
+
+          <div className="p-4 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleCopyToClipboard(proposalJsonModal.jsonText, 'JSON da Proposta Comercial')}
+                className="px-4 py-2 bg-white border border-slate-200 hover:border-indigo-300 text-slate-700 hover:text-indigo-600 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Copiar JSON
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadProposalJsonFile(proposalJsonModal.jsonText, proposalJsonModal.fileName)}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Baixar .JSON
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setProposalJsonModal(null)}
+              className="px-4 py-2 text-xs font-bold text-slate-500 hover:text-slate-700 cursor-pointer"
+            >
+              Fechar
+            </button>
+          </div>
+        </motion.div>
+      </div>
+    );
   };
 
   const printDetailedFlow = (simResult: CommissionResult | null) => {
@@ -6451,19 +7332,23 @@ export default function App() {
 
     const isNfModeHtml = isNfRepasseFormaPagamento(data.forma_pagamento_comissao);
     let waterfall: WaterfallResult | null = null;
-    if ((data as any).manual_waterfall) {
-      const candidate = obterRateioConsolidado((data as any).manual_waterfall);
+    if (waterfallResult && (!data || !(data as any).id || (data as any).id === result?.id)) {
+      const candidate = obterRateioConsolidado(waterfallResult);
       if (candidate && (!isNfModeHtml || candidate.detalhesParcelas.length === 1)) {
         waterfall = candidate;
       }
-    } else if (waterfallResult && (!data || !(data as any).id || (data as any).id === result?.id)) {
-      const candidate = obterRateioConsolidado(waterfallResult);
+    } else if ((data as any).manual_waterfall) {
+      const candidate = obterRateioConsolidado((data as any).manual_waterfall);
       if (candidate && (!isNfModeHtml || candidate.detalhesParcelas.length === 1)) {
         waterfall = candidate;
       }
     }
     if (!waterfall) {
-      const activeParties = (data as any).commissioned_parties || (data as any).commissionedParties || commissionedParties || [];
+      const activePartiesForCalc = resolveAuthoritativeParties({
+        data,
+        liveCommissionedParties: commissionedParties,
+        activeResultId: result?.id
+      });
       const currentEmp = empreendimentos.find(e => e.nome === property.empreendimento);
       const sim = processarProposta(
         payments,
@@ -6477,7 +7362,7 @@ export default function App() {
         effectivePercComissao,
         sim.fluxo,
         data.forma_pagamento_comissao || 'PAGADORIA',
-        activeParties,
+        activePartiesForCalc,
         currentEmp?.regras_comissao
       );
     }
@@ -6487,67 +7372,18 @@ export default function App() {
     const vgvTotal = data.valorTotalProposta || sumAllParcelas;
     const precoImovelTotal = Math.max(0, vgvTotal - comissaoTotal);
 
-    // Mapear com precisão cargos e nomes flegados para ocultar e somar na Imobiliária
-    const rawPartiesForHideCheck = [
-      ...((data as any).commissioned_parties || []),
-      ...((data as any).commissionedParties || []),
-      ...((data as any).manual_waterfall?.participantes || []),
-      ...(waterfall?.participantes || []),
-      ...(commissionedParties || [])
-    ];
-    
-    const hiddenRolesSet = new Set<string>();
-    const visibleRolesSet = new Set<string>();
-    const hiddenRoleAndNameSet = new Set<string>();
-    
-    rawPartiesForHideCheck.forEach((p: any) => {
-      const rNorm = p.role ? p.role.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-      if (!rNorm) return;
-      if (p.hideAndSum) {
-        hiddenRolesSet.add(rNorm);
-        if (p.name) {
-          p.name.split(',').forEach((n: string) => {
-            const nNorm = n.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-            if (nNorm) hiddenRoleAndNameSet.add(`${rNorm}:::${nNorm}`);
-          });
-        }
-      } else {
-        visibleRolesSet.add(rNorm);
-      }
+    // 5 - EQUIPE DE VENDAS E CREDENCIAIS DOS PARTICIPANTES NA VENDA (RATEIO)
+    const {
+      isPartyHidden,
+      participants: activeParticipantsList
+    } = resolveCredenciaisParticipantes({
+      data,
+      cargosList: cargos,
+      liveCommissionedParties: commissionedParties,
+      activeResultId: result?.id,
+      waterfall,
+      effectiveSigners
     });
-
-    const isPartyHidden = (role?: string, name?: string, partyObj?: any): boolean => {
-      if (partyObj && typeof partyObj.hideAndSum === 'boolean') {
-        return partyObj.hideAndSum;
-      }
-      if (role && isImobiliariaRole(role)) return false;
-      if (name && isImobiliariaRole(name)) return false;
-
-      const roleNorm = role ? role.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-      const nameNorm = name ? name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-
-      // Se temos o cargo e nome combinados, verificar se esse cargo específico foi flegado
-      if (roleNorm && nameNorm && hiddenRoleAndNameSet.has(`${roleNorm}:::${nameNorm}`)) {
-        return true;
-      }
-
-      // Se o cargo foi flegado para ocultação (e não possui nenhuma instância explícita visível)
-      if (roleNorm && !visibleRolesSet.has(roleNorm)) {
-        if (hiddenRolesSet.has(roleNorm)) return true;
-        for (const hr of hiddenRolesSet) {
-          if (hr === roleNorm) return true;
-          const numRole = roleNorm.match(/\b([0-9]+)\b/)?.[1];
-          const numHr = hr.match(/\b([0-9]+)\b/)?.[1];
-          if (numRole && numHr && numRole !== numHr) {
-            continue;
-          }
-          if (roleNorm.includes(hr) || hr.includes(roleNorm)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    };
 
     const activeParticipants = (waterfall?.participantes || []).filter((p: any) => {
       if (isImobiliariaRole(p.role)) return true;
@@ -6609,103 +7445,6 @@ export default function App() {
     const cidadeForo = empCidade;
     const ufForo = empEstado;
     const localAssinatura = `${empCidade} - ${empEstado}`;
-
-    // 5 - EQUIPE DE VENDAS E CREDENCIAIS DOS PARTICIPANTES NA VENDA (RATEIO)
-    const activeParticipantsList: Array<{
-      nome: string;
-      apelido: string;
-      cpf: string;
-      creci: string;
-      cargo: string;
-    }> = [];
-
-    const effectiveCommissionedParties = [
-      ...((waterfall && waterfall.participantes) || []),
-      ...((data as any).manual_waterfall?.participantes || []),
-      ...((data as any).commissioned_parties || []),
-      ...((data as any).commissionedParties || []),
-      ...(commissionedParties || [])
-    ];
-
-    const activeParties = (effectiveCommissionedParties || []).filter((p: any) => {
-      if (p.hideAndSum) return false;
-      if (isPartyHidden(p.role, p.name, p)) return false;
-      const rLower = (p.role || '').toLowerCase().trim();
-      if (rLower === 'imobiliária' || rLower === 'imobiliaria') return false;
-      return true;
-    });
-
-    activeParties.forEach((p: any) => {
-      let rawName = p.name ? String(p.name).trim() : '';
-      if (!rawName || rawName.includes('___')) {
-        // Tentar resolver o nome do beneficiário através da salesTeam ou cadastro de cargos
-        const roleLower = (p.role || '').toLowerCase().trim();
-        if (roleLower.includes('corretor 1') && salesTeam.corretor1) rawName = salesTeam.corretor1;
-        else if (roleLower.includes('corretor 2') && salesTeam.corretor2) rawName = salesTeam.corretor2;
-        else if (roleLower.includes('gerente') && salesTeam.gerente) rawName = salesTeam.gerente;
-        else if (roleLower.includes('diretor') && salesTeam.diretor) rawName = salesTeam.diretor;
-        else if (roleLower.includes('coordenador') && salesTeam.coordenador) rawName = salesTeam.coordenador;
-        else {
-          const matchCargo = cargos.find(c => (c.cargo || '').toLowerCase().trim() === roleLower);
-          if (matchCargo) rawName = matchCargo.nome;
-          else rawName = p.role || 'Participante';
-        }
-      }
-
-      const names = rawName.split(',');
-      names.forEach((n: string) => {
-        const nameTrimmed = n.trim();
-        if (!nameTrimmed) return;
-
-        const existing = activeParticipantsList.find(ap => ap.nome.toLowerCase().trim() === nameTrimmed.toLowerCase());
-        if (existing) {
-          const currentRoles = existing.cargo.split(',').map((r: string) => r.trim().toLowerCase());
-          if (p.role && !currentRoles.includes(p.role.trim().toLowerCase())) {
-            existing.cargo = `${existing.cargo}, ${p.role.trim()}`;
-          }
-          return;
-        }
-
-        const match = cargos.find(c => 
-          (c.nome && c.nome.toLowerCase().trim() === nameTrimmed.toLowerCase()) ||
-          (c.apelido && c.apelido.toLowerCase().trim() === nameTrimmed.toLowerCase())
-        ) || cargos.find(c => 
-          c.nome && c.nome.toLowerCase().trim().startsWith(nameTrimmed.toLowerCase())
-        );
-
-        if (match) {
-          activeParticipantsList.push({
-            nome: match.nome,
-            apelido: match.apelido || nameTrimmed.split(' ')[0],
-            cpf: match.cpf_cnpj || '-',
-            creci: match.creci || '-',
-            cargo: p.role || match.cargo
-          });
-        } else {
-          activeParticipantsList.push({
-            nome: nameTrimmed,
-            apelido: nameTrimmed.split(' ')[0],
-            cpf: '-',
-            creci: '-',
-            cargo: p.role || 'Beneficiário'
-          });
-        }
-      });
-    });
-
-    if (effectiveSigners.length > 0) {
-      effectiveSigners.forEach((sig: any) => {
-        if (!sig.name || sig.name.includes('___')) return;
-        const match = activeParticipantsList.find(ap => 
-          ap.nome.toLowerCase().trim() === sig.name.toLowerCase().trim() ||
-          ap.apelido.toLowerCase().trim() === sig.name.toLowerCase().trim()
-        );
-        if (match) {
-          if (sig.cpf && sig.cpf.trim() && (match.cpf === '-' || !match.cpf)) match.cpf = sig.cpf.trim();
-          if (sig.creci && sig.creci.trim() && (match.creci === '-' || !match.creci)) match.creci = sig.creci.trim();
-        }
-      });
-    }
 
     const teamRowsHtml = activeParticipantsList.length === 0
       ? `<tr><td colspan="5" style="text-align: center; color: #64748b; font-style: italic; padding: 12px;">Nenhum participante associado a esta venda com dados de cadastro.</td></tr>`
@@ -6779,19 +7518,7 @@ export default function App() {
         </div>
       `).join('');
 
-    // Tabela 1: Condição de Pagamento da Proposta (Fluxo Bruto)
-    const paymentRowsHtml = payments.map((p: any, idx: number) => `
-      <tr>
-        <td style="text-align: center; font-weight: 600;">${idx + 1}</td>
-        <td><strong>${p.tipo || 'Parcela'}</strong></td>
-        <td style="text-align: center; font-family: monospace;">${p.quantidade || 1}x</td>
-        <td style="text-align: center; font-family: monospace;">${p.dataPrimeiroVencimento || p.vencimento || '-'}</td>
-        <td style="text-align: right; font-family: monospace;">${formatCurrency(p.valorUnitario || (p.valorTotal / (p.quantidade || 1)))}</td>
-        <td style="text-align: right; font-family: monospace; font-weight: 600;">${formatCurrency(p.valorTotal)}</td>
-      </tr>
-    `).join('');
-
-    // Tabela 2: Condição de Pagamento do Preço (Líquido do Imóvel = VGV - Comissões do Rateio Salvo)
+    // Simulação de fluxo (usada na Tabela 1 para Vencimento Final e nas Tabelas 2 e 3)
     const paymentsWithIndex = payments.map((p: any, idx: number) => ({ ...p, _seriesIndex: idx }));
     const currentEmpObj = empreendimentos.find(e => e.nome === property.empreendimento);
     let simCalc = (simulationResult && simulationResult.fluxo && simulationResult.fluxo.length > 0 && (!data || !(data as any).id || (data as any).id === result?.id))
@@ -6815,6 +7542,24 @@ export default function App() {
       };
     }
 
+    // Tabela 1: Condição de Pagamento da Proposta (Fluxo Bruto)
+    const paymentRowsHtml = payments.map((p: any, idx: number) => {
+      const primeiroVenc = p.dataPrimeiroVencimento || p.vencimento || '-';
+      const vencimentoFinal = resolveVencimentoFinalSerie(p, idx, simCalc?.fluxo, installmentConfigs);
+      return `
+      <tr>
+        <td style="text-align: center; font-weight: 600;">${idx + 1}</td>
+        <td><strong>${p.tipo || 'Parcela'}</strong></td>
+        <td style="text-align: center; font-family: monospace;">${p.quantidade || 1}x</td>
+        <td style="text-align: center; font-family: monospace;">${primeiroVenc}</td>
+        <td style="text-align: center; font-family: monospace;">${vencimentoFinal}</td>
+        <td style="text-align: right; font-family: monospace;">${formatCurrency(p.valorUnitario || (p.valorTotal / (p.quantidade || 1)))}</td>
+        <td style="text-align: right; font-family: monospace; font-weight: 600;">${formatCurrency(p.valorTotal)}</td>
+      </tr>
+    `;
+    }).join('');
+
+    // Tabela 2: Condição de Pagamento do Preço (Líquido do Imóvel = VGV - Comissões do Rateio Salvo)
     const condicaoPrecoItems = (simCalc?.condicaoPreco && simCalc.condicaoPreco.length > 0)
       ? simCalc.condicaoPreco
       : extrairCondicaoPagamentoDoFluxo(simCalc?.fluxo || [], 'preco');
@@ -6833,16 +7578,20 @@ export default function App() {
           <td style="text-align: right; font-family: monospace; font-weight: 600;">${formatCurrency(p.valorTotal || 0)}</td>
         </tr>
       `).join('')
-      : payments.map((p: any) => `
+      : payments.map((p: any, idx: number) => {
+        const primeiroVenc = p.dataPrimeiroVencimento || p.vencimento || '-';
+        const vencimentoFinal = resolveVencimentoFinalSerie(p, idx, simCalc?.fluxo, installmentConfigs);
+        return `
         <tr>
           <td style="text-align: center; font-family: monospace;">${p.quantidade || 1}x</td>
           <td><strong>${p.tipo || 'Parcela'}</strong></td>
           <td style="text-align: right; font-family: monospace;">${formatCurrency(p.valorUnitario || (p.valorTotal / (p.quantidade || 1)))}</td>
-          <td style="text-align: center; font-family: monospace;">${p.dataPrimeiroVencimento || p.vencimento || '-'}</td>
-          <td style="text-align: center; font-family: monospace;">${p.vencimento || '-'}</td>
+          <td style="text-align: center; font-family: monospace;">${primeiroVenc}</td>
+          <td style="text-align: center; font-family: monospace;">${vencimentoFinal}</td>
           <td style="text-align: right; font-family: monospace; font-weight: 600;">${formatCurrency(p.valorTotal)}</td>
         </tr>
-      `).join('');
+      `;
+      }).join('');
 
     // Tabela 3: Condição de Pagamento das Comissões (Retenção / Liquidação dos Honorários)
     const condicaoComissaoItems = (simCalc?.condicaoComissao && simCalc.condicaoComissao.length > 0)
@@ -7675,6 +8424,7 @@ export default function App() {
             <th>Tipo de Parcela</th>
             <th style="text-align: center;">Qtd</th>
             <th style="text-align: center;">1.º Vencimento</th>
+            <th style="text-align: center;">Vencimento Final</th>
             <th style="text-align: right;">Valor Unitário</th>
             <th style="text-align: right;">Total da Série</th>
           </tr>
@@ -7682,7 +8432,7 @@ export default function App() {
         <tbody>
           ${paymentRowsHtml}
           <tr style="font-weight: bold; background-color: #f1f5f9;">
-            <td colspan="5" style="text-align: right;">VALOR TOTAL DA PROPOSTA:</td>
+            <td colspan="6" style="text-align: right;">VALOR TOTAL DA PROPOSTA:</td>
             <td style="text-align: right; font-family: monospace; color: #0f172a;">${formatCurrency(sumAllParcelas)}</td>
           </tr>
         </tbody>
@@ -8176,19 +8926,23 @@ export default function App() {
 
     const isNfModePdf = isNfRepasseFormaPagamento(data.forma_pagamento_comissao);
     let waterfall: WaterfallResult | null = null;
-    if ((data as any).manual_waterfall) {
-      const candidate = obterRateioConsolidado((data as any).manual_waterfall);
+    if (waterfallResult && (!data || !(data as any).id || (data as any).id === result?.id)) {
+      const candidate = obterRateioConsolidado(waterfallResult);
       if (candidate && (!isNfModePdf || candidate.detalhesParcelas.length === 1)) {
         waterfall = candidate;
       }
-    } else if (waterfallResult && (!data || !(data as any).id || (data as any).id === result?.id)) {
-      const candidate = obterRateioConsolidado(waterfallResult);
+    } else if ((data as any).manual_waterfall) {
+      const candidate = obterRateioConsolidado((data as any).manual_waterfall);
       if (candidate && (!isNfModePdf || candidate.detalhesParcelas.length === 1)) {
         waterfall = candidate;
       }
     }
     if (!waterfall) {
-      const activeParties = (data as any).commissioned_parties || (data as any).commissionedParties || commissionedParties || [];
+      const activeParties = resolveAuthoritativeParties({
+        data,
+        liveCommissionedParties: commissionedParties,
+        activeResultId: result?.id
+      });
       const currentEmp = empreendimentos.find(e => e.nome === property.empreendimento);
       const sim = processarProposta(
         payments,
@@ -8212,67 +8966,17 @@ export default function App() {
     const vgvTotal = data.valorTotalProposta || sumAllParcelas;
     const precoImovelTotal = Math.max(0, vgvTotal - comissaoTotal);
 
-    // Mapear com precisão cargos e nomes flegados para ocultar e somar na Imobiliária
-    const rawPartiesForHideCheck = [
-      ...((data as any).commissioned_parties || []),
-      ...((data as any).commissionedParties || []),
-      ...((data as any).manual_waterfall?.participantes || []),
-      ...(waterfall?.participantes || []),
-      ...(commissionedParties || [])
-    ];
-    
-    const hiddenRolesSet = new Set<string>();
-    const visibleRolesSet = new Set<string>();
-    const hiddenRoleAndNameSet = new Set<string>();
-    
-    rawPartiesForHideCheck.forEach((p: any) => {
-      const rNorm = p.role ? p.role.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-      if (!rNorm) return;
-      if (p.hideAndSum) {
-        hiddenRolesSet.add(rNorm);
-        if (p.name) {
-          p.name.split(',').forEach((n: string) => {
-            const nNorm = n.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-            if (nNorm) hiddenRoleAndNameSet.add(`${rNorm}:::${nNorm}`);
-          });
-        }
-      } else {
-        visibleRolesSet.add(rNorm);
-      }
+    const {
+      isPartyHidden,
+      participants: activeParticipantsListPdf
+    } = resolveCredenciaisParticipantes({
+      data,
+      cargosList: cargos,
+      liveCommissionedParties: commissionedParties,
+      activeResultId: result?.id,
+      waterfall,
+      effectiveSigners
     });
-
-    const isPartyHidden = (role?: string, name?: string, partyObj?: any): boolean => {
-      if (partyObj && typeof partyObj.hideAndSum === 'boolean') {
-        return partyObj.hideAndSum;
-      }
-      if (role && isImobiliariaRole(role)) return false;
-      if (name && isImobiliariaRole(name)) return false;
-
-      const roleNorm = role ? role.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-      const nameNorm = name ? name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-
-      // Se temos o cargo e nome combinados, verificar se esse cargo específico foi flegado
-      if (roleNorm && nameNorm && hiddenRoleAndNameSet.has(`${roleNorm}:::${nameNorm}`)) {
-        return true;
-      }
-
-      // Se o cargo foi flegado para ocultação (e não possui nenhuma instância explícita visível)
-      if (roleNorm && !visibleRolesSet.has(roleNorm)) {
-        if (hiddenRolesSet.has(roleNorm)) return true;
-        for (const hr of hiddenRolesSet) {
-          if (hr === roleNorm) return true;
-          const numRole = roleNorm.match(/\b([0-9]+)\b/)?.[1];
-          const numHr = hr.match(/\b([0-9]+)\b/)?.[1];
-          if (numRole && numHr && numRole !== numHr) {
-            continue;
-          }
-          if (roleNorm.includes(hr) || hr.includes(roleNorm)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    };
 
     const activeParticipants = (waterfall?.participantes || []).filter((p: any) => {
       if (isImobiliariaRole(p.role)) return true;
@@ -8454,44 +9158,6 @@ export default function App() {
     y = (cDoc as any).lastAutoTable.finalY + 6;
 
     // 4 - CONDIÇÕES DE PAGAMENTO (Tabelas)
-    checkPage(30);
-    cDoc.setFontSize(8.5);
-    cDoc.setFont("helvetica", "bold");
-    cDoc.setTextColor(15, 23, 42);
-    cDoc.text("Tabela 1 - CONDIÇÃO DE PAGAMENTO DA PROPOSTA (Fluxo Bruto)", 14, y);
-    y += 2;
-
-    const p1Rows = payments.map((p: any, idx: number) => [
-      String(idx + 1),
-      p.tipo || 'Parcela',
-      `${p.quantidade || 1}x`,
-      p.dataPrimeiroVencimento || p.vencimento || '-',
-      formatCurrency(p.valorUnitario || (p.valorTotal / (p.quantidade || 1))),
-      formatCurrency(p.valorTotal)
-    ]);
-
-    autoTable(cDoc, {
-      startY: y,
-      head: [["#", "Tipo de Parcela", "Qtd", "1.º Vencimento", "Valor Unit.", "Total"]],
-      body: [
-        ...p1Rows,
-        [{ content: "VALOR TOTAL DA PROPOSTA:", colSpan: 5, styles: { halign: 'right', fontStyle: 'bold' } }, { content: formatCurrency(sumAllParcelas), styles: { fontStyle: 'bold', halign: 'right' } }]
-      ],
-      styles: { fontSize: 7, cellPadding: 1.8 },
-      headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255] },
-      columnStyles: { 0: { halign: 'center', cellWidth: 10 }, 2: { halign: 'center', cellWidth: 14 }, 3: { halign: 'center', cellWidth: 26 }, 4: { halign: 'right', cellWidth: 32 }, 5: { halign: 'right', cellWidth: 34 } },
-      margin: { left: 14, right: 14 }
-    });
-    y = (cDoc as any).lastAutoTable.finalY + 6;
-
-    // Tabela 2 - CONDIÇÃO DE PAGAMENTO DO PREÇO (Líquido do Imóvel)
-    checkPage(30);
-    cDoc.setFontSize(8.5);
-    cDoc.setFont("helvetica", "bold");
-    cDoc.setTextColor(15, 23, 42);
-    cDoc.text("Tabela 2 - CONDIÇÃO DE PAGAMENTO DO PREÇO", 14, y);
-    y += 2;
-
     const paymentsWithIndex = payments.map((p: any, idx: number) => ({ ...p, _seriesIndex: idx }));
     const currentEmpObj = empreendimentos.find(e => e.nome === property.empreendimento);
     let simCalc = (simulationResult && simulationResult.fluxo && simulationResult.fluxo.length > 0 && (!data || !(data as any).id || (data as any).id === result?.id))
@@ -8514,6 +9180,56 @@ export default function App() {
       };
     }
 
+    checkPage(30);
+    cDoc.setFontSize(8.5);
+    cDoc.setFont("helvetica", "bold");
+    cDoc.setTextColor(15, 23, 42);
+    cDoc.text("Tabela 1 - CONDIÇÃO DE PAGAMENTO DA PROPOSTA (Fluxo Bruto)", 14, y);
+    y += 2;
+
+    const p1Rows = payments.map((p: any, idx: number) => {
+      const primeiroVenc = p.dataPrimeiroVencimento || p.vencimento || '-';
+      const vencimentoFinal = resolveVencimentoFinalSerie(p, idx, simCalc?.fluxo, installmentConfigs);
+      return [
+        String(idx + 1),
+        p.tipo || 'Parcela',
+        `${p.quantidade || 1}x`,
+        primeiroVenc,
+        vencimentoFinal,
+        formatCurrency(p.valorUnitario || (p.valorTotal / (p.quantidade || 1))),
+        formatCurrency(p.valorTotal)
+      ];
+    });
+
+    autoTable(cDoc, {
+      startY: y,
+      head: [["#", "Tipo de Parcela", "Qtd", "1.º Vencimento", "Vencimento Final", "Valor Unit.", "Total"]],
+      body: [
+        ...p1Rows,
+        [{ content: "VALOR TOTAL DA PROPOSTA:", colSpan: 6, styles: { halign: 'right', fontStyle: 'bold' } }, { content: formatCurrency(sumAllParcelas), styles: { fontStyle: 'bold', halign: 'right' } }]
+      ],
+      styles: { fontSize: 7, cellPadding: 1.8 },
+      headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255] },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 8 },
+        2: { halign: 'center', cellWidth: 12 },
+        3: { halign: 'center', cellWidth: 23 },
+        4: { halign: 'center', cellWidth: 23 },
+        5: { halign: 'right', cellWidth: 28 },
+        6: { halign: 'right', cellWidth: 30 }
+      },
+      margin: { left: 14, right: 14 }
+    });
+    y = (cDoc as any).lastAutoTable.finalY + 6;
+
+    // Tabela 2 - CONDIÇÃO DE PAGAMENTO DO PREÇO (Líquido do Imóvel)
+    checkPage(30);
+    cDoc.setFontSize(8.5);
+    cDoc.setFont("helvetica", "bold");
+    cDoc.setTextColor(15, 23, 42);
+    cDoc.text("Tabela 2 - CONDIÇÃO DE PAGAMENTO DO PREÇO", 14, y);
+    y += 2;
+
     const condicaoPrecoItemsPdf = (simCalc?.condicaoPreco && simCalc.condicaoPreco.length > 0)
       ? simCalc.condicaoPreco
       : extrairCondicaoPagamentoDoFluxo(simCalc?.fluxo || [], 'preco');
@@ -8530,12 +9246,12 @@ export default function App() {
           p.vencimentoFinal || p.vencimento || '-',
           formatCurrency(p.valorTotal || 0)
         ])
-      : payments.map((p: any) => [
+      : payments.map((p: any, idx: number) => [
           `${p.quantidade || 1}x`,
           p.tipo || 'Parcela',
           formatCurrency(p.valorUnitario || (p.valorTotal / (p.quantidade || 1))),
           p.dataPrimeiroVencimento || p.vencimento || '-',
-          p.vencimento || '-',
+          resolveVencimentoFinalSerie(p, idx, simCalc?.fluxo, installmentConfigs),
           formatCurrency(p.valorTotal)
         ]);
 
@@ -8616,81 +9332,6 @@ export default function App() {
     cDoc.setTextColor(15, 23, 42);
     cDoc.text("5 - EQUIPE DE VENDAS E CREDENCIAIS DOS PARTICIPANTES", 14, y);
     y += 2;
-
-    const effectiveCommissionedPartiesPdf = (data as any).commissioned_parties || 
-                                           (data as any).commissionedParties || 
-                                           commissionedParties || [];
-
-    const activeParticipantsListPdf: Array<{
-      nome: string;
-      apelido: string;
-      cpf: string;
-      creci: string;
-      cargo: string;
-    }> = [];
-
-    const activePartiesPdf = (effectiveCommissionedPartiesPdf || []).filter((p: any) => {
-      if (p.hideAndSum) return false;
-      const rLower = (p.role || '').toLowerCase().trim();
-      if (rLower === 'imobiliária' || rLower === 'imobiliaria') return false;
-      return p.name && p.name.trim() !== '' && !p.name.includes('___');
-    });
-
-    activePartiesPdf.forEach((p: any) => {
-      const names = p.name.split(',');
-      names.forEach((n: string) => {
-        const nameTrimmed = n.trim();
-        if (!nameTrimmed) return;
-
-        const existing = activeParticipantsListPdf.find(ap => ap.nome.toLowerCase().trim() === nameTrimmed.toLowerCase());
-        if (existing) {
-          const currentRoles = existing.cargo.split(',').map((r: string) => r.trim().toLowerCase());
-          if (p.role && !currentRoles.includes(p.role.trim().toLowerCase())) {
-            existing.cargo = `${existing.cargo}, ${p.role.trim()}`;
-          }
-          return;
-        }
-
-        const match = cargos.find(c => 
-          (c.nome && c.nome.toLowerCase().trim() === nameTrimmed.toLowerCase()) ||
-          (c.apelido && c.apelido.toLowerCase().trim() === nameTrimmed.toLowerCase())
-        ) || cargos.find(c => 
-          c.nome && c.nome.toLowerCase().trim().startsWith(nameTrimmed.toLowerCase())
-        );
-
-        if (match) {
-          activeParticipantsListPdf.push({
-            nome: match.nome,
-            apelido: match.apelido || nameTrimmed.split(' ')[0],
-            cpf: match.cpf_cnpj || '-',
-            creci: match.creci || '-',
-            cargo: p.role || match.cargo
-          });
-        } else {
-          activeParticipantsListPdf.push({
-            nome: nameTrimmed,
-            apelido: nameTrimmed.split(' ')[0],
-            cpf: '-',
-            creci: '-',
-            cargo: p.role
-          });
-        }
-      });
-    });
-
-    if (effectiveSigners.length > 0) {
-      effectiveSigners.forEach((sig: any) => {
-        if (!sig.name || sig.name.includes('___')) return;
-        const match = activeParticipantsListPdf.find(ap => 
-          ap.nome.toLowerCase().trim() === sig.name.toLowerCase().trim() ||
-          ap.apelido.toLowerCase().trim() === sig.name.toLowerCase().trim()
-        );
-        if (match) {
-          if (sig.cpf && sig.cpf.trim() && (match.cpf === '-' || !match.cpf)) match.cpf = sig.cpf.trim();
-          if (sig.creci && sig.creci.trim() && (match.creci === '-' || !match.creci)) match.creci = sig.creci.trim();
-        }
-      });
-    }
 
     const teamList: any[] = activeParticipantsListPdf.map(p => [
       p.nome,
@@ -9235,7 +9876,12 @@ export default function App() {
         const empDocx = empreendimentos.find(e => e.nome === (data as any).property?.empreendimento);
         const percDocx = (data as any).percentualComissao || percentualComissao || 5;
         const simDocx = processarProposta(paymentsDocx, percDocx, empDocx?.regras_comissao, installmentConfigs, data.forma_pagamento_comissao);
-        docxWaterfall = calcularRateioCascata(baseV, percDocx, simDocx.fluxo, data.forma_pagamento_comissao, (data as any).commissioned_parties || commissionedParties, empDocx?.regras_comissao);
+        const authoritativeDocxParties = resolveAuthoritativeParties({
+          data,
+          liveCommissionedParties: commissionedParties,
+          activeResultId: result?.id
+        });
+        docxWaterfall = calcularRateioCascata(baseV, percDocx, simDocx.fluxo, data.forma_pagamento_comissao, authoritativeDocxParties, empDocx?.regras_comissao);
       }
 
       await generateDocxContract({
@@ -9243,7 +9889,8 @@ export default function App() {
         signersList: finalSigners,
         cargosList: cargos,
         waterfall: docxWaterfall,
-        commissionedParties
+        commissionedParties,
+        activeResultId: result?.id
       });
 
       showToast("Contrato de Corretagem em Word (.docx) baixado com sucesso!", "success");
@@ -9255,63 +9902,79 @@ export default function App() {
     }
   };
 
-  const printProposalRJ = (data: ExtractionResult | SavedExtraction) => {
-    if (!data) return;
+  const printProposalRJ = (
+    data?: ExtractionResult | SavedExtraction | null,
+    options?: { blank?: boolean }
+  ) => {
+    const isBlank = Boolean(options?.blank || !data);
+    const safeData = (data || {}) as Partial<ExtractionResult & SavedExtraction>;
 
-    const customers = (data.customers || [(data as any).customer]).filter(Boolean);
-    const firstCustomer = customers[0] || {};
-    const secondCustomer = customers[1] || {};
-    const address = (data.address || {}) as AddressData;
-    const property = (data.property || {}) as PropertyData;
-    const salesTeam = ((data as any).salesTeam || (data as any).sales_team || {}) as SalesTeam;
+    const customers = isBlank
+      ? []
+      : (safeData.customers || [(safeData as any).customer]).filter(Boolean);
+    const firstCustomer = (customers[0] || {}) as any;
+    const secondCustomer = (customers[1] || {}) as any;
+    const address = (isBlank ? {} : (safeData.address || {})) as Partial<AddressData>;
+    const property = (isBlank ? {} : (safeData.property || {})) as Partial<PropertyData>;
+    const salesTeam = (isBlank
+      ? {}
+      : ((safeData as any).salesTeam || (safeData as any).sales_team || {})) as Partial<SalesTeam>;
+    const payments = isBlank ? [] : (safeData.payments || []);
+
+    const escapeHtml = (value: unknown) =>
+      String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
 
     const formatCurrency = (val: number) => {
-      return val.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+      return Number(val || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
     };
 
-    const paymentRows = data.payments.map(p => `
+    const paymentRows = payments.map(p => `
       <tr>
-        <td class="col-qtd">${p.quantidade}</td>
-        <td class="col-desc">${p.tipo}</td>
+        <td class="col-qtd">${escapeHtml(p.quantidade)}</td>
+        <td class="col-desc">${escapeHtml(p.tipo)}</td>
         <td class="col-unit">${formatCurrency(p.valorUnitario)}</td>
-        <td class="col-venc">${p.vencimento}</td>
+        <td class="col-venc">${escapeHtml(p.vencimento)}</td>
         <td class="col-total">${formatCurrency(p.valorTotal)}</td>
       </tr>
     `).join('');
 
     // Fill empty rows to reach 12
-    const emptyRowsCount = Math.max(0, 12 - data.payments.length);
+    const emptyRowsCount = Math.max(0, 12 - payments.length);
     const emptyRows = Array(emptyRowsCount).fill(`
       <tr>
-        <td class="col-qtd"></td>
-        <td class="col-desc"></td>
-        <td class="col-unit"></td>
-        <td class="col-venc"></td>
-        <td class="col-total">R$ 0,00</td>
+        <td class="col-qtd">&nbsp;</td>
+        <td class="col-desc">&nbsp;</td>
+        <td class="col-unit">&nbsp;</td>
+        <td class="col-venc">&nbsp;</td>
+        <td class="col-total">${isBlank ? '&nbsp;' : 'R$ 0,00'}</td>
       </tr>
     `).join('');
 
-    const totalValue = data.payments.reduce((acc, p) => acc + p.valorTotal, 0);
+    const totalValue = payments.reduce((acc, p) => acc + (p.valorTotal || 0), 0);
 
     const html = `
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
     <meta charset="UTF-8">
-    <title>Ficha R&J - Engenharia de Fluxo v4</title>
+    <title>${isBlank ? 'Proposta Comercial em Branco - Ficha R&J' : 'Ficha R&J - Engenharia de Fluxo v4'}</title>
     <style>
-        @page { size: A4; margin: 0.5cm; }
+        @page { size: A4 portrait; margin: 0.45cm; }
         * { box-sizing: border-box; }
         body { 
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
             margin: 0; padding: 10px; color: #000; 
-            line-height: 1; font-size: 8.5px; 
+            line-height: 1.05; font-size: 8.5px; 
             background-color: #f0f2f5; 
         }
         .toolbar { 
             position: fixed; top: 0; left: 0; right: 0; 
             background: #002d57; padding: 12px; 
-            display: flex; justify-content: center; gap: 15px; 
+            display: flex; justify-content: center; gap: 12px; 
             z-index: 1000; box-shadow: 0 2px 10px rgba(0,0,0,0.3);
         }
         .btn { 
@@ -9322,25 +9985,28 @@ export default function App() {
         }
         .btn-print { background: #27ae60; }
         .btn-print:hover { background: #2ecc71; transform: translateY(-1px); }
+        .btn-close { background: #475569; }
+        .btn-close:hover { background: #334155; }
         .content-wrapper { 
-            margin: 60px auto 10px; 
+            margin: 58px auto 10px; 
             background: white; 
-            padding: 25px; 
+            padding: 20px 24px; 
             max-width: 820px; 
-            min-height: 29.7cm;
+            min-height: 28.6cm;
             box-shadow: 0 0 20px rgba(0,0,0,0.1);
         }
         .header { 
             display: flex; align-items: center; justify-content: space-between;
-            margin-bottom: 10px; border-bottom: 2.5px solid #002d57; padding-bottom: 8px; 
+            margin-bottom: 8px; border-bottom: 2.5px solid #002d57; padding-bottom: 6px; 
         }
-        .logo-img { max-height: 45px; width: auto; }
-        .header-text { text-align: right; }
+        .header-text { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
         .doc-title { font-size: 13px; font-weight: 900; color: #002d57; text-transform: uppercase; }
+        .doc-subtitle { font-size: 8.5px; font-weight: 700; color: #475569; text-transform: uppercase; letter-spacing: 0.4px; margin-top: 2px; }
+        .doc-date { font-size: 9px; font-weight: 700; color: #002d57; white-space: nowrap; }
         .section-title { 
             background-color: #002d57; color: white; 
-            padding: 5px 12px; font-weight: bold; 
-            margin-top: 10px; font-size: 9px; 
+            padding: 4.5px 12px; font-weight: bold; 
+            margin-top: 8px; font-size: 9px; 
             border-radius: 3px 3px 0 0; text-transform: uppercase; 
             letter-spacing: 0.5px;
         }
@@ -9351,7 +10017,7 @@ export default function App() {
         }
         th, td { 
             border: 1px solid #333; padding: 0 8px; 
-            height: 25px; vertical-align: middle; 
+            height: 23px; vertical-align: middle; 
             overflow: hidden; text-overflow: ellipsis;
         }
         th { 
@@ -9359,8 +10025,8 @@ export default function App() {
             font-size: 8px; font-weight: bold; 
             text-align: center; border-bottom: 2px solid #000;
         }
-        .label { font-weight: 700; color: #002d57; font-size: 8px; text-transform: uppercase; display: inline-block; width: 85px; }
-        .data-input { display: inline-block; width: calc(100% - 90px); vertical-align: middle; }
+        .label { font-weight: 700; color: #002d57; font-size: 8px; text-transform: uppercase; display: inline-block; width: 92px; }
+        .data-input { display: inline-block; width: calc(100% - 97px); vertical-align: middle; }
         .col-qtd { width: 7%; text-align: center; }
         .col-desc { width: 33%; }
         .col-unit { width: 20%; text-align: right; font-weight: 600; }
@@ -9374,54 +10040,74 @@ export default function App() {
             background-color: #002d57 !important; color: white !important; 
             font-weight: bold; font-size: 10px; height: 26px; 
         }
+        .total-blank-cell {
+            background-color: #ffffff !important;
+            color: #002d57 !important;
+            text-align: left !important;
+            padding-left: 8px !important;
+            border: 1.5px solid #002d57 !important;
+            font-size: 9.5px;
+        }
         .obs-box { 
             border: 1.5px solid #000; border-top: none;
-            padding: 10px; min-height: 60px; font-size: 8.5px;
+            padding: 8px 10px; min-height: 68px; font-size: 8.5px;
+        }
+        .obs-line {
+            border-bottom: 1px dotted #94a3b8;
+            height: 16px;
+            width: 100%;
         }
         .footer-sig { 
-            margin-top: 30px; display: flex; justify-content: space-around; 
+            margin-top: 26px; display: flex; justify-content: space-around; gap: 16px;
+            page-break-inside: avoid;
         }
         .sig-line { 
-            border-top: 1.5px solid #000; width: 42%; 
+            border-top: 1.5px solid #000; width: ${isBlank ? '31%' : '42%'}; 
             text-align: center; padding-top: 5px; 
-            font-size: 8.5px; font-weight: bold; color: #002d57;
+            font-size: 8px; font-weight: bold; color: #002d57;
         }
         @media print {
             .toolbar { display: none !important; }
             body { background: white; padding: 0; }
-            .content-wrapper { margin: 0; padding: 0; box-shadow: none; border: none; }
+            .content-wrapper { margin: 0; padding: 0; box-shadow: none; border: none; min-height: auto; }
             table { border: 1.2pt solid #000 !important; }
-            th, td { border: 0.5pt solid #000 !important; }
-            .section-title, .total-row { background-color: #002d57 !important; color: white !important; -webkit-print-color-adjust: exact; }
-            .col-total { background-color: #f2f2f2 !important; -webkit-print-color-adjust: exact; }
+            th, td { border: 0.5pt solid #000 !important; height: 21px; }
+            .section-title, .total-row { background-color: #002d57 !important; color: white !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+            .total-blank-cell { background-color: #ffffff !important; color: #002d57 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+            .col-total { background-color: ${isBlank ? '#ffffff' : '#f2f2f2'} !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
         }
     </style>
 </head>
 <body>
     <div class="toolbar">
-        <button class="btn btn-print" onclick="window.print()">🖨️ Finalizar e Imprimir</button>
+        <button class="btn btn-print" onclick="window.print()">🖨️ ${isBlank ? 'Imprimir Proposta em Branco' : 'Finalizar e Imprimir'}</button>
+        <button class="btn btn-close" onclick="window.close()">Fechar</button>
     </div>
     <div class="content-wrapper">
         <div class="header">
-            <div class="header-text" style="width: 100%; text-align: center;">
-                <div class="doc-title">Ficha Cadastral e Fluxo de Venda</div>
+            <div class="header-text" style="${isBlank ? '' : 'justify-content: center; text-align: center;'}">
+                <div>
+                    <div class="doc-title">${isBlank ? 'Proposta Comercial — Ficha Cadastral e Fluxo de Venda' : 'Ficha Cadastral e Fluxo de Venda'}</div>
+                    ${isBlank ? '<div class="doc-subtitle">Formulário em branco para preenchimento manual</div>' : ''}
+                </div>
+                ${isBlank ? '<div class="doc-date">Data: ____/____/________</div>' : ''}
             </div>
         </div>
 
         <div class="section-title">1. DADOS DO IMÓVEL E VENDAS</div>
         <table>
             <tr>
-                <td colspan="2"><span class="label">Empreendimento:</span> <span class="data-input">${property.empreendimento || ""}</span></td>
-                <td><span class="label">Unidade:</span> <span class="data-input">${property.unidade || ""}</span></td>
-                <td><span class="label">Torre:</span> <span class="data-input">${property.torre || ""}</span></td>
+                <td colspan="2"><span class="label">Empreendimento:</span> <span class="data-input">${isBlank ? '' : escapeHtml(property.empreendimento)}</span></td>
+                <td><span class="label">Unidade:</span> <span class="data-input">${isBlank ? '' : escapeHtml(property.unidade)}</span></td>
+                <td><span class="label">Torre:</span> <span class="data-input">${isBlank ? '' : escapeHtml(property.torre)}</span></td>
             </tr>
             <tr>
-                <td colspan="2"><span class="label">Corretor(a):</span> <span class="data-input">${salesTeam.corretor1 || ""}</span></td>
-                <td colspan="2"><span class="label">Gerente:</span> <span class="data-input">${salesTeam.gerente || ""}</span></td>
+                <td colspan="2"><span class="label">Corretor(a) 01:</span> <span class="data-input">${isBlank ? '' : escapeHtml(salesTeam.corretor1)}</span></td>
+                <td colspan="2"><span class="label">Gerente 01:</span> <span class="data-input">${isBlank ? '' : escapeHtml(salesTeam.gerente)}</span></td>
             </tr>
             <tr>
-                <td colspan="2"><span class="label">Corretor(a):</span> <span class="data-input">${salesTeam.corretor2 || ""}</span></td>
-                <td colspan="2"><span class="label">Gerente:</span> <span class="data-input"></span></td>
+                <td colspan="2"><span class="label">Corretor(a) 02:</span> <span class="data-input">${isBlank ? '' : escapeHtml(salesTeam.corretor2)}</span></td>
+                <td colspan="2"><span class="label">${isBlank ? 'Equipe / Diretor:' : 'Gerente:'}</span> <span class="data-input"></span></td>
             </tr>
         </table>
 
@@ -9435,55 +10121,55 @@ export default function App() {
             </thead>
             <tbody>
                 <tr>
-                    <td><span class="label">Nome Completo:</span> <span class="data-input">${firstCustomer.nome || ""}</span></td>
-                    <td><span class="label">Nome Completo:</span> <span class="data-input">${secondCustomer.nome || ""}</span></td>
+                    <td><span class="label">Nome Completo:</span> <span class="data-input">${isBlank ? '' : escapeHtml(firstCustomer.nome)}</span></td>
+                    <td><span class="label">Nome Completo:</span> <span class="data-input">${isBlank ? '' : escapeHtml(secondCustomer.nome)}</span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">CPF:</span> <span class="data-input">${firstCustomer.cpf || ""}</span></td>
-                    <td><span class="label">CPF:</span> <span class="data-input">${secondCustomer.cpf || ""}</span></td>
+                    <td><span class="label">CPF:</span> <span class="data-input">${isBlank ? '' : escapeHtml(firstCustomer.cpf)}</span></td>
+                    <td><span class="label">CPF:</span> <span class="data-input">${isBlank ? '' : escapeHtml(secondCustomer.cpf)}</span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">Telefone:</span> <span class="data-input">${firstCustomer.telefone || ""}</span></td>
-                    <td><span class="label">Telefone:</span> <span class="data-input">${secondCustomer.telefone || ""}</span></td>
+                    <td><span class="label">Telefone:</span> <span class="data-input">${isBlank ? '' : escapeHtml(firstCustomer.telefone)}</span></td>
+                    <td><span class="label">Telefone:</span> <span class="data-input">${isBlank ? '' : escapeHtml(secondCustomer.telefone)}</span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">E-mail:</span> <span class="data-input">${firstCustomer.email || ""}</span></td>
-                    <td><span class="label">E-mail:</span> <span class="data-input">${secondCustomer.email || ""}</span></td>
+                    <td><span class="label">E-mail:</span> <span class="data-input">${isBlank ? '' : escapeHtml(firstCustomer.email)}</span></td>
+                    <td><span class="label">E-mail:</span> <span class="data-input">${isBlank ? '' : escapeHtml(secondCustomer.email)}</span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">RG/Órgão:</span> <span class="data-input">${firstCustomer.rgNumero || ""} ${firstCustomer.rgOrgao || ""}</span></td>
-                    <td><span class="label">RG/Órgão:</span> <span class="data-input">${secondCustomer.rgNumero || ""} ${secondCustomer.rgOrgao || ""}</span></td>
+                    <td><span class="label">RG/Órgão:</span> <span class="data-input">${isBlank ? '' : `${escapeHtml(firstCustomer.rgNumero)} ${escapeHtml(firstCustomer.rgOrgao)}`.trim()}</span></td>
+                    <td><span class="label">RG/Órgão:</span> <span class="data-input">${isBlank ? '' : `${escapeHtml(secondCustomer.rgNumero)} ${escapeHtml(secondCustomer.rgOrgao)}`.trim()}</span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">Data de Nascimento:</span> <span class="data-input">${firstCustomer.dataNascimento || ""}</span></td>
-                    <td><span class="label">Data de Nascimento:</span> <span class="data-input">${secondCustomer.dataNascimento || ""}</span></td>
+                    <td><span class="label">Data Nascimento:</span> <span class="data-input">${isBlank ? '' : escapeHtml(firstCustomer.dataNascimento)}</span></td>
+                    <td><span class="label">Data Nascimento:</span> <span class="data-input">${isBlank ? '' : escapeHtml(secondCustomer.dataNascimento)}</span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">Estado Civil:</span> <span class="data-input">${firstCustomer.estadoCivil || ""}</span></td>
-                    <td><span class="label">Estado Civil:</span> <span class="data-input">${secondCustomer.estadoCivil || ""}</span></td>
+                    <td><span class="label">Estado Civil:</span> <span class="data-input">${isBlank ? '' : escapeHtml(firstCustomer.estadoCivil)}</span></td>
+                    <td><span class="label">Estado Civil:</span> <span class="data-input">${isBlank ? '' : escapeHtml(secondCustomer.estadoCivil)}</span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">Profissão:</span> <span class="data-input">${firstCustomer.profissao || ""}</span></td>
-                    <td><span class="label">Profissão:</span> <span class="data-input">${secondCustomer.profissao || ""}</span></td>
+                    <td><span class="label">Profissão:</span> <span class="data-input">${isBlank ? '' : escapeHtml(firstCustomer.profissao)}</span></td>
+                    <td><span class="label">Profissão:</span> <span class="data-input">${isBlank ? '' : escapeHtml(secondCustomer.profissao)}</span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">Endereço:</span> <span class="data-input">${address.logradouro || ""}</span></td>
+                    <td><span class="label">Endereço:</span> <span class="data-input">${isBlank ? '' : escapeHtml(address.logradouro)}</span></td>
                     <td><span class="label">Endereço:</span> <span class="data-input"></span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">n.º/ Complemento:</span> <span class="data-input">${address.numero || ""} ${address.complemento || ""}</span></td>
+                    <td><span class="label">n.º/ Complemento:</span> <span class="data-input">${isBlank ? '' : `${escapeHtml(address.numero)} ${escapeHtml(address.complemento)}`.trim()}</span></td>
                     <td><span class="label">n.º/ Complemento:</span> <span class="data-input"></span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">Bairro:</span> <span class="data-input">${address.bairro || ""}</span></td>
+                    <td><span class="label">Bairro:</span> <span class="data-input">${isBlank ? '' : escapeHtml(address.bairro)}</span></td>
                     <td><span class="label">Bairro:</span> <span class="data-input"></span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">Cidade/Estado:</span> <span class="data-input">${address.cidade || ""} / ${address.estado || ""}</span></td>
+                    <td><span class="label">Cidade/Estado:</span> <span class="data-input">${isBlank ? '' : `${escapeHtml(address.cidade)} ${address.estado ? `/ ${escapeHtml(address.estado)}` : ''}`.trim()}</span></td>
                     <td><span class="label">Cidade/Estado:</span> <span class="data-input"></span></td>
                 </tr>
                 <tr>
-                    <td><span class="label">CEP:</span> <span class="data-input">${address.cep || ""}</span></td>
+                    <td><span class="label">CEP:</span> <span class="data-input">${isBlank ? '' : escapeHtml(address.cep)}</span></td>
                     <td><span class="label">CEP:</span> <span class="data-input"></span></td>
                 </tr>
             </tbody>
@@ -9507,28 +10193,44 @@ export default function App() {
             <tfoot>
                 <tr class="total-row">
                     <td colspan="4" style="text-align: right; padding-right: 15px; border: none;">VALOR TOTAL DA PROPOSTA:</td>
-                    <td style="text-align: right; padding-right: 8px;">${formatCurrency(totalValue)}</td>
+                    ${isBlank
+                      ? '<td class="total-blank-cell">R$</td>'
+                      : `<td style="text-align: right; padding-right: 8px;">${formatCurrency(totalValue)}</td>`
+                    }
                 </tr>
             </tfoot>
         </table>
 
         <div class="section-title">4. Observações e Condições Especiais</div>
-        <div class="obs-box"></div>
+        <div class="obs-box">
+          ${isBlank ? '<div class="obs-line"></div><div class="obs-line"></div><div class="obs-line"></div><div class="obs-line"></div>' : ''}
+        </div>
 
         <div class="footer-sig">
             <div class="sig-line">Assinatura do Proponente 01</div>
             <div class="sig-line">Assinatura do Proponente 02</div>
+            ${isBlank ? '<div class="sig-line">Corretor(a) Responsável</div>' : ''}
         </div>
     </div>
+    <script>
+      window.onload = function() {
+        if (window.opener) {
+          setTimeout(function() { window.print(); }, 250);
+        }
+      };
+    </script>
 </body>
 </html>
     `;
 
-    const printWindow = window.open('', '_blank');
-    if (printWindow) {
-      printWindow.document.write(html);
-      printWindow.document.close();
-    }
+    openPrintReportHtml(
+      html,
+      isBlank ? 'proposta_comercial_em_branco' : 'ficha_rj_proposta'
+    );
+  };
+
+  const printBlankProposalRJ = () => {
+    printProposalRJ(null, { blank: true });
   };
 
   const persistAssinafyTokens = (
@@ -9541,9 +10243,9 @@ export default function App() {
     const resolvedActive = safeTokens.find(t => t.id === nextActiveId) || safeTokens[0];
     setAssinafyTokens(safeTokens);
     setActiveAssinafyTokenId(resolvedActive.id);
-    localStorage.setItem('rj_assinafy_tokens', JSON.stringify(safeTokens));
-    localStorage.setItem('rj_assinafy_active_token_id', resolvedActive.id);
-    localStorage.setItem('rj_assinafy_token', resolvedActive.token || '');
+    safeStorageSet('rj_assinafy_tokens', JSON.stringify(safeTokens));
+    safeStorageSet('rj_assinafy_active_token_id', resolvedActive.id);
+    safeStorageSet('rj_assinafy_token', resolvedActive.token || '');
   };
 
   const handleSelectAssinafyToken = (id: string) => {
@@ -9594,7 +10296,7 @@ export default function App() {
   const saveAssinafySettings = (sandbox: boolean) => {
     persistAssinafyTokens(assinafyTokens, activeAssinafyTokenId);
     setIsSandboxAssinafy(sandbox);
-    localStorage.setItem('rj_assinafy_sandbox', sandbox ? 'true' : 'false');
+    safeStorageSet('rj_assinafy_sandbox', sandbox ? 'true' : 'false');
     showToast("Configurações da Assinafy salvas com sucesso!", "success");
   };
 
@@ -9624,7 +10326,7 @@ export default function App() {
           return e;
         });
         setAssinafyEnvelopes(updatedEnvelopes);
-        localStorage.setItem('rj_assinafy_envelopes', JSON.stringify(updatedEnvelopes));
+        safeStorageSet('rj_assinafy_envelopes', JSON.stringify(updatedEnvelopes));
         showToast("Status do envelope atualizado!", "success");
       } else if (response.status === 404 || data.notFound) {
         const updatedEnvelopes = assinafyEnvelopes.map(e => {
@@ -9637,7 +10339,7 @@ export default function App() {
           return e;
         });
         setAssinafyEnvelopes(updatedEnvelopes);
-        localStorage.setItem('rj_assinafy_envelopes', JSON.stringify(updatedEnvelopes));
+        safeStorageSet('rj_assinafy_envelopes', JSON.stringify(updatedEnvelopes));
         showToast("Documento não encontrado na Assinafy (pode ter sido excluído ou pertence a outro token).", "info");
       } else if (response.status === 401 || data.unauthorized) {
         showToast("Token de API da Assinafy inválido ou expirado. Verifique as configurações.", "error");
@@ -9653,7 +10355,7 @@ export default function App() {
   const removeEnvelopeFromTracking = (id: string) => {
     const updated = assinafyEnvelopes.filter(e => e.id !== id);
     setAssinafyEnvelopes(updated);
-    localStorage.setItem('rj_assinafy_envelopes', JSON.stringify(updated));
+    safeStorageSet('rj_assinafy_envelopes', JSON.stringify(updated));
     showToast("Histórico de envelope removido.", "info");
   };
 
@@ -9962,56 +10664,13 @@ export default function App() {
         finalSigners = getContractSignersList(result, cargos, commissionedParties);
       }
 
-      // Mapear cargos flegados para ocultar no contrato
-      const allPartySources = [
-        ...((result as any).commissioned_parties || []),
-        ...((result as any).commissionedParties || []),
-        ...((result as any).manual_waterfall?.participantes || []),
-        ...(commissionedParties || [])
-      ];
-      const hiddenRolesSet = new Set<string>();
-      const visibleRolesSet = new Set<string>();
-      const hiddenRoleAndNameSet = new Set<string>();
-      allPartySources.forEach((p: any) => {
-        const rNorm = p.role ? p.role.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-        if (!rNorm) return;
-        if (p.hideAndSum) {
-          hiddenRolesSet.add(rNorm);
-          if (p.name) {
-            p.name.split(',').forEach((n: string) => {
-              const nNorm = n.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-              if (nNorm) hiddenRoleAndNameSet.add(`${rNorm}:::${nNorm}`);
-            });
-          }
-        } else {
-          visibleRolesSet.add(rNorm);
-        }
+      // Mapear cargos flegados para ocultar no contrato a partir da fonte autoritativa
+      const authoritativeAssinafyParties = resolveAuthoritativeParties({
+        data: result,
+        liveCommissionedParties: commissionedParties,
+        activeResultId: result?.id
       });
-      const isPartyHidden = (role?: string, name?: string, partyObj?: any): boolean => {
-        if (partyObj && typeof partyObj.hideAndSum === 'boolean') {
-          return partyObj.hideAndSum;
-        }
-        if (role && isImobiliariaRole(role)) return false;
-        if (name && isImobiliariaRole(name)) return false;
-        const roleNorm = role ? role.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-        const nameNorm = name ? name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim() : '';
-        if (roleNorm && nameNorm && hiddenRoleAndNameSet.has(`${roleNorm}:::${nameNorm}`)) return true;
-        if (roleNorm && !visibleRolesSet.has(roleNorm)) {
-          if (hiddenRolesSet.has(roleNorm)) return true;
-          for (const hr of hiddenRolesSet) {
-            if (hr === roleNorm) return true;
-            const numRole = roleNorm.match(/\b([0-9]+)\b/)?.[1];
-            const numHr = hr.match(/\b([0-9]+)\b/)?.[1];
-            if (numRole && numHr && numRole !== numHr) {
-              continue;
-            }
-            if (roleNorm.includes(hr) || hr.includes(roleNorm)) {
-              return true;
-            }
-          }
-        }
-        return false;
-      };
+      const isPartyHidden = createHiddenPartyChecker(authoritativeAssinafyParties);
 
       // 1. Enriquecer signatários cadastrados garantindo conformidade com Participantes Cadastrados
       // Signatários externos que não constam em cargos têm seus dados (nome, e-mail, cpf, telefone) rigorosamente preservados.
@@ -10258,7 +10917,7 @@ export default function App() {
 
       const updatedEnvelopes = [newEnvelope, ...assinafyEnvelopes];
       setAssinafyEnvelopes(updatedEnvelopes);
-      localStorage.setItem('rj_assinafy_envelopes', JSON.stringify(updatedEnvelopes));
+      safeStorageSet('rj_assinafy_envelopes', JSON.stringify(updatedEnvelopes));
 
       showToast(
         `Envelope de assinatura eletrônica do ${
@@ -10482,7 +11141,7 @@ export default function App() {
     }
 
     if (visibleParcelas.length === 0) {
-      alert("Nenhuma parcela de comissão com valor maior que zero foi encontrada.");
+      showToast("Nenhuma parcela de comissão com valor maior que zero foi encontrada.", "error");
       return;
     }
 
@@ -10596,7 +11255,7 @@ export default function App() {
 
   const exportRateioToWebropay = async (waterfall: WaterfallResult | null) => {
     if (!result) {
-      alert("Nenhuma proposta carregada para exportação.");
+      showToast("Nenhuma proposta carregada para exportação.", "error");
       return;
     }
 
@@ -10630,9 +11289,345 @@ export default function App() {
       showToast("Planilha Webropay (.xlsx) gerada com sucesso!", "success");
     } catch (err: any) {
       console.error("Erro ao gerar planilha Webropay:", err);
-      alert("Erro ao gerar planilha Webropay: " + (err.message || err));
+      showToast("Erro ao gerar planilha Webropay: " + (err.message || err), "error");
     } finally {
       setIsExportingWebropay(false);
+    }
+  };
+
+  const handleDownloadRateioTemplate = async () => {
+    try {
+      await downloadRateioTemplateXlsx();
+      showToast('Planilha modelo (.xlsx) para geração de rateio baixada com sucesso!', 'success');
+    } catch (err: any) {
+      console.error('Erro ao gerar planilha modelo de rateio:', err);
+      showToast('Erro ao gerar planilha modelo: ' + (err?.message || err), 'error');
+    }
+  };
+
+  const handleUploadRateioSpreadsheet = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setIsImportingRateioSheet(true);
+    try {
+      const parsed = await parseRateioSpreadsheet(file, {
+        existingResult: result,
+        existingParties: commissionedParties,
+        empreendimentos,
+        cargos
+      });
+
+      const hasExistingProposal = Boolean(result && result.payments && result.payments.length > 0);
+
+      if (hasExistingProposal && result) {
+        const existingFormaPagamento = result.forma_pagamento_comissao || 'PAGADORIA';
+        const existingEmpName = result.property?.empreendimento || '';
+        const currentEmp = empreendimentos.find(
+          emp => emp.nome?.toLowerCase().trim() === existingEmpName.toLowerCase().trim()
+        );
+        const existingPayments = result.payments || [];
+        const sumAllParcelas = existingPayments.reduce((acc, p) => acc + (Number(p.valorTotal) || 0), 0);
+        const sumExcluded = existingPayments
+          .filter(p => isExcludedFromCommissionBase(p.tipo))
+          .reduce((acc, p) => acc + (Number(p.valorTotal) || 0), 0);
+        const existingVgv =
+          result.valorTotalProposta && result.valorTotalProposta > 0
+            ? Number(result.valorTotalProposta)
+            : Number(sumAllParcelas.toFixed(2));
+        const existingBaseVendaTotal = Math.max(
+          0,
+          Number(((sumAllParcelas > 0 ? sumAllParcelas : existingVgv) - sumExcluded).toFixed(2))
+        );
+
+        let nextCommissionedParties = commissionedParties;
+        let nextPercentualComissao = percentualComissao;
+        let finalWaterfall: WaterfallResult;
+        let finalSim: CommissionResult;
+        const combinedWarnings: string[] = [];
+
+        if (parsed.directWaterfall) {
+          const simBase = processarProposta(
+            existingPayments,
+            parsed.percentualComissao,
+            currentEmp?.regras_comissao,
+            installmentConfigs,
+            existingFormaPagamento,
+            existingVgv
+          );
+          const aligned = alignWebropayToExistingProposal(
+            parsed.directWaterfall,
+            parsed.commissionedParties,
+            simBase.fluxo,
+            existingBaseVendaTotal
+          );
+          finalWaterfall = aligned.waterfall;
+          nextCommissionedParties = aligned.commissionedParties;
+          nextPercentualComissao = aligned.percentualComissao;
+
+          if (
+            parsed.pagadorInfo &&
+            parsed.pagadorInfo.valorVenda > 0 &&
+            Math.abs(parsed.pagadorInfo.valorVenda - existingBaseVendaTotal) > 1
+          ) {
+            combinedWarnings.push(
+              `VGV da planilha (${parsed.pagadorInfo.valorVenda.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}) difere do VGV da proposta (${existingBaseVendaTotal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}); os dados e parcelas da proposta foram preservados.`
+            );
+          }
+          parsed.warnings
+            .filter(w => !w.includes('Valor da Venda'))
+            .forEach(w => combinedWarnings.push(w));
+          combinedWarnings.push(...aligned.warnings);
+
+          const fluxoDeducao = aplicarDeducaoRateioAoFluxo(
+            simBase.fluxo,
+            finalWaterfall.detalhesParcelas,
+            existingFormaPagamento
+          );
+          finalSim = {
+            ...simBase,
+            comissaoTotal: finalWaterfall.comissaoTotal,
+            saldoComissaoRestante: finalWaterfall.saldoRestanteComissao,
+            isViavel: finalWaterfall.saldoRestanteComissao <= 0.01,
+            fluxo: fluxoDeducao,
+            condicaoPreco: extrairCondicaoPagamentoDoFluxo(fluxoDeducao, 'preco'),
+            condicaoComissao: extrairCondicaoComissaoAplicada(fluxoDeducao, finalWaterfall.detalhesParcelas, existingFormaPagamento)
+          };
+        } else {
+          if (parsed.hasExplicitCargos) {
+            nextCommissionedParties = parsed.commissionedParties.map(p => {
+              if (p.comissaoTipo === 'VALOR') {
+                const pct = existingBaseVendaTotal > 0 ? Number((((p.comissaoValor || 0) / existingBaseVendaTotal) * 100).toFixed(12)) : 0;
+                return { ...p, percentage: pct };
+              }
+              return {
+                ...p,
+                comissaoValor: existingBaseVendaTotal > 0 ? Number((((p.percentage || 0) / 100) * existingBaseVendaTotal).toFixed(2)) : 0
+              };
+            });
+          }
+
+          if (parsed.metadata.comissaoGlobalInformada && parsed.metadata.comissaoGlobalInformada > 0) {
+            nextPercentualComissao = parsed.metadata.comissaoGlobalInformada;
+          } else if (parsed.hasExplicitCargos) {
+            nextPercentualComissao = Number(
+              nextCommissionedParties
+                .reduce((acc, p) => acc + (Number(p.percentage) || 0) + (Number(p.taxaPremio) || 0), 0)
+                .toFixed(10)
+            );
+          }
+
+          const simBase = processarProposta(
+            existingPayments,
+            nextPercentualComissao,
+            currentEmp?.regras_comissao,
+            installmentConfigs,
+            existingFormaPagamento,
+            existingVgv
+          );
+          const { fluxo: fluxoWithDeductions } = overlayTabularDeductionsOnFluxo(
+            parsed.payments,
+            simBase.fluxo,
+            installmentConfigs
+          );
+          finalWaterfall = calcularRateioCascata(
+            existingBaseVendaTotal,
+            nextPercentualComissao,
+            fluxoWithDeductions,
+            existingFormaPagamento,
+            nextCommissionedParties,
+            currentEmp?.regras_comissao
+          );
+
+          const fluxoDeducao = aplicarDeducaoRateioAoFluxo(
+            simBase.fluxo,
+            finalWaterfall.detalhesParcelas,
+            existingFormaPagamento
+          );
+          finalSim = {
+            ...simBase,
+            comissaoTotal: finalWaterfall.comissaoTotal,
+            saldoComissaoRestante: finalWaterfall.saldoRestanteComissao,
+            isViavel: finalWaterfall.saldoRestanteComissao <= 0.01,
+            fluxo: fluxoDeducao,
+            condicaoPreco: extrairCondicaoPagamentoDoFluxo(fluxoDeducao, 'preco'),
+            condicaoComissao: extrairCondicaoComissaoAplicada(fluxoDeducao, finalWaterfall.detalhesParcelas, existingFormaPagamento)
+          };
+          combinedWarnings.push(...parsed.warnings);
+        }
+
+        const nextResult: ExtractionResult = {
+          ...result,
+          commissionedParties: nextCommissionedParties,
+          commissioned_parties: nextCommissionedParties,
+          percentualComissao: nextPercentualComissao,
+          manual_waterfall: finalWaterfall
+        };
+
+        setIsManualRateio(true);
+        setIsEditingRateio(false);
+        setCommissionedParties(nextCommissionedParties);
+        setPercentualComissao(nextPercentualComissao);
+        setResult(nextResult);
+        setSimulationResult(finalSim);
+        setWaterfallResult(finalWaterfall);
+        setRateioSpreadsheetNotice({
+          fileName: file.name,
+          parcelasCount: finalWaterfall.detalhesParcelas.filter(d => d.valorRetido > 0).length,
+          cargosCount: nextCommissionedParties.length,
+          vgv: existingVgv,
+          comissaoPct: nextPercentualComissao,
+          warnings: combinedWarnings
+        });
+        setView('rateio');
+        showToast(
+          `Rateio e deduções nas parcelas atualizados a partir de "${file.name}" sem alterar a proposta!`,
+          'success'
+        );
+        return;
+      }
+
+      const resolvedEmp = parsed.metadata.empreendimento || result?.property?.empreendimento || 'Proposta via Planilha';
+      const resolvedUnidade = parsed.metadata.unidade || result?.property?.unidade || 'A definir';
+      const resolvedTorre = parsed.metadata.torre || result?.property?.torre || '';
+      const resolvedComprador = parsed.metadata.comprador || result?.customers?.[0]?.nome || '';
+      const pagador = parsed.pagadorInfo;
+
+      const baseAddress = {
+        cep: pagador?.cep || result?.address?.cep || '',
+        logradouro: pagador?.endereco || result?.address?.logradouro || '',
+        numero: result?.address?.numero || '',
+        complemento: result?.address?.complemento || '',
+        bairro: result?.address?.bairro || '',
+        cidade: result?.address?.cidade || '',
+        estado: result?.address?.estado || ''
+      };
+
+      const baseCustomer = result?.customers?.[0] || {
+        nome: resolvedComprador,
+        cpf: pagador?.cpf || '',
+        telefone: pagador?.telefone || '',
+        email: pagador?.email || '',
+        dataNascimento: '',
+        rgNumero: '',
+        rgOrgao: '',
+        rgDataExpedicao: '',
+        estadoCivil: '',
+        profissao: '',
+        naturalidade: '',
+        nacionalidade: '',
+        address: baseAddress
+      };
+
+      const updatedPrimaryCustomer = {
+        ...baseCustomer,
+        nome: resolvedComprador || baseCustomer.nome,
+        cpf: pagador?.cpf || baseCustomer.cpf || '',
+        telefone: pagador?.telefone || baseCustomer.telefone || '',
+        email: pagador?.email || baseCustomer.email || '',
+        address: {
+          ...(baseCustomer.address || baseAddress),
+          cep: pagador?.cep || baseCustomer.address?.cep || baseAddress.cep,
+          logradouro: pagador?.endereco || baseCustomer.address?.logradouro || baseAddress.logradouro
+        }
+      };
+
+      const updatedCustomers = result?.customers && result.customers.length > 0
+        ? [updatedPrimaryCustomer, ...result.customers.slice(1)]
+        : [updatedPrimaryCustomer];
+
+      const nextFormaPagamento = parsed.metadata.formaPagamento || result?.forma_pagamento_comissao || 'PAGADORIA';
+      const currentEmp = empreendimentos.find(
+        emp => emp.nome?.toLowerCase().trim() === resolvedEmp.toLowerCase().trim()
+      );
+
+      let sim = processarProposta(
+        parsed.payments,
+        parsed.percentualComissao,
+        currentEmp?.regras_comissao,
+        installmentConfigs,
+        nextFormaPagamento,
+        parsed.valorTotalProposta
+      );
+
+      const waterfall = parsed.directWaterfall
+        ? parsed.directWaterfall
+        : calcularRateioCascata(
+            parsed.baseVendaTotal,
+            parsed.percentualComissao,
+            sim.fluxo,
+            nextFormaPagamento,
+            parsed.commissionedParties,
+            currentEmp?.regras_comissao
+          );
+
+      if (waterfall && waterfall.detalhesParcelas && waterfall.detalhesParcelas.length > 0) {
+        const fluxoDeducao = aplicarDeducaoRateioAoFluxo(sim.fluxo, waterfall.detalhesParcelas, nextFormaPagamento);
+        sim = {
+          ...sim,
+          fluxo: fluxoDeducao,
+          condicaoPreco: extrairCondicaoPagamentoDoFluxo(fluxoDeducao, 'preco'),
+          condicaoComissao: extrairCondicaoComissaoAplicada(fluxoDeducao, waterfall.detalhesParcelas, nextFormaPagamento)
+        };
+      }
+
+      const nextResult: ExtractionResult = {
+        ...(result || {
+          address: baseAddress,
+          salesTeam: { corretor1: '', corretor2: '', gerente: '' },
+          validations: { cpfMatch: true, totalValueMatch: true },
+          proposta_status: 'AGUARDANDO APROVAÇÃO',
+          cvc_status: 'PENDENTE',
+          corretagem_status: 'PENDENTE',
+          informacoes_adicionais: ''
+        }),
+        address: baseAddress,
+        property: {
+          ...(result?.property || { empreendimento: resolvedEmp, unidade: resolvedUnidade }),
+          empreendimento: resolvedEmp,
+          unidade: resolvedUnidade,
+          torre: resolvedTorre,
+          endereco: pagador?.endereco || result?.property?.endereco || ''
+        },
+        customers: updatedCustomers,
+        payments: parsed.payments,
+        valorTotalProposta: parsed.valorTotalProposta,
+        forma_pagamento_comissao: nextFormaPagamento,
+        tipo_minuta_corretagem: nextFormaPagamento === 'NF/REPASSE' ? 'NF_REPASSE' : 'PADRAO',
+        commissionedParties: parsed.commissionedParties,
+        commissioned_parties: parsed.commissionedParties,
+        percentualComissao: parsed.percentualComissao,
+        manual_waterfall: waterfall
+      };
+
+      setIsManualRateio(Boolean(parsed.directWaterfall));
+      setIsEditingRateio(false);
+      setCommissionedParties(parsed.commissionedParties);
+      setPercentualComissao(parsed.percentualComissao);
+      setResult(nextResult);
+      setSimulationResult(sim);
+      setWaterfallResult(waterfall);
+      setRateioSpreadsheetNotice({
+        fileName: file.name,
+        parcelasCount: parsed.directWaterfall
+          ? parsed.directWaterfall.detalhesParcelas.filter(d => d.valorRetido > 0).length
+          : parsed.payments.length,
+        cargosCount: parsed.commissionedParties.length,
+        vgv: parsed.valorTotalProposta,
+        comissaoPct: parsed.percentualComissao,
+        warnings: parsed.warnings
+      });
+      setView('rateio');
+      showToast(
+        `Rateio gerado a partir de "${file.name}" (${parsed.directWaterfall ? 'Planilha Webropay' : `${parsed.payments.length} linhas de parcelas`}, VGV ${parsed.valorTotalProposta.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})!`,
+        'success'
+      );
+    } catch (err: any) {
+      console.error('Erro ao importar planilha de rateio:', err);
+      showToast(err?.message || 'Não foi possível ler a planilha de rateio.', 'error');
+    } finally {
+      setIsImportingRateioSheet(false);
     }
   };
 
@@ -10646,61 +11641,12 @@ export default function App() {
     const activeParticipants = waterfall.participantes;
     
     // Compilar dados de credenciais para a impressão
-    const activeParticipantsList: Array<{
-      nome: string;
-      apelido: string;
-      cpf: string;
-      creci: string;
-      cargo: string;
-    }> = [];
-
-    const activeParties = (commissionedParties || []).filter((p: any) => {
-      if (p.hideAndSum) return false;
-      const rLower = (p.role || '').toLowerCase().trim();
-      if (rLower === 'imobiliária' || rLower === 'imobiliaria') return false;
-      return p.name && p.name.trim() !== '' && !p.name.includes('___');
-    });
-
-    activeParties.forEach((p: any) => {
-      const names = p.name.split(',');
-      names.forEach((n: string) => {
-        const nameTrimmed = n.trim();
-        if (!nameTrimmed) return;
-
-        const existing = activeParticipantsList.find(ap => ap.nome.toLowerCase().trim() === nameTrimmed.toLowerCase());
-        if (existing) {
-          const currentRoles = existing.cargo.split(',').map((r: string) => r.trim().toLowerCase());
-          if (p.role && !currentRoles.includes(p.role.trim().toLowerCase())) {
-            existing.cargo = `${existing.cargo}, ${p.role.trim()}`;
-          }
-          return;
-        }
-
-        const match = cargos.find(c => 
-          (c.nome && c.nome.toLowerCase().trim() === nameTrimmed.toLowerCase()) ||
-          (c.apelido && c.apelido.toLowerCase().trim() === nameTrimmed.toLowerCase())
-        ) || cargos.find(c => 
-          c.nome && c.nome.toLowerCase().trim().startsWith(nameTrimmed.toLowerCase())
-        );
-
-        if (match) {
-          activeParticipantsList.push({
-            nome: match.nome,
-            apelido: match.apelido || nameTrimmed.split(' ')[0],
-            cpf: match.cpf_cnpj || '-',
-            creci: match.creci || '-',
-            cargo: p.role || match.cargo
-          });
-        } else {
-          activeParticipantsList.push({
-            nome: nameTrimmed,
-            apelido: nameTrimmed.split(' ')[0],
-            cpf: '-',
-            creci: '-',
-            cargo: p.role
-          });
-        }
-      });
+    const { participants: activeParticipantsList } = resolveCredenciaisParticipantes({
+      data: result,
+      cargosList: cargos,
+      liveCommissionedParties: commissionedParties,
+      activeResultId: result?.id,
+      overrideParties: commissionedParties
     });
 
     const printParticipantsHtml = activeParticipantsList.length === 0 
@@ -11007,8 +11953,8 @@ export default function App() {
         <thead>
             <tr>
                 <th style="width: 22%;">Cargo / Participante</th>
-                <th class="text-right" style="width: 12%;">Alíquota VGV (pj)</th>
-                <th class="text-right" style="width: 12%;">Taxa Prêmio (%)</th>
+                <th class="text-right" style="width: 12%;">Comissão (%)</th>
+                <th class="text-right" style="width: 12%;">Prêmio (%)</th>
                 <th class="text-right" style="width: 14%;">Teto Nominal (Tj)</th>
                 <th class="text-right" style="width: 12%;">Coef. Fluxo (wj)</th>
                 <th style="width: 15%;">Regra / Exceção</th>
@@ -11182,7 +12128,7 @@ Status de Conciliação: ${diag.secaoIII.statusConciliacao}
 - Consistência das Alíquotas: ${diag.secaoI.somaAliquotas.toFixed(2)}% (${diag.secaoI.consistenciaAliquotas ? 'CONFORME (∑ (p_j + Prêmio) = t_c)' : 'DIVERGENTE'})
 
 Participantes e Tetos Contratuais:
-${diag.secaoI.participantes.map(p => `• ${p.label} | Alíquota VGV: ${p.aliquotaVGV.toFixed(2)}% | Taxa Prêmio: ${(p.taxaPremio || 0).toFixed(2)}% | Teto Nominal: ${p.tetoNominal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} | Perc. Parcela: ${p.regraFluxo > 0 ? p.regraFluxo.toFixed(2) + '%' : 'Partes Iguais (Em branco)'} | Regra: ${p.excecao} | ${p.tierLabel}`).join('\n')}
+${diag.secaoI.participantes.map(p => `• ${p.label} | Comissão: ${p.aliquotaVGV.toFixed(2)}% | Prêmio: ${(p.taxaPremio || 0).toFixed(2)}% | Teto Nominal: ${p.tetoNominal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} | Perc. Parcela: ${p.regraFluxo > 0 ? p.regraFluxo.toFixed(2) + '%' : 'Partes Iguais (Em branco)'} | Regra: ${p.excecao} | ${p.tierLabel}`).join('\n')}
 
 --- SEÇÃO II: AMORTIZAÇÃO DO FLUXO DE RECEBÍVEIS ---
 ${diag.secaoII.map(r => `#${r.linha} | ${r.vencimento} | ${r.tipo} | Bruto: ${r.parcelaBruta.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} | Retenção: ${r.deducaoAplicada.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} | Líq. Incorporador: ${r.saldoIncorporador.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} | Devedor: ${r.saldoDevedorComissao.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}`).join('\n')}
@@ -11291,8 +12237,8 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 font-bold uppercase text-[10px]">
                   <th className="p-3">Cargo / Participante</th>
-                  <th className="p-3 text-right">Alíquota s/ VGV (p_j)</th>
-                  <th className="p-3 text-right text-amber-600">Taxa Prêmio (%)</th>
+                  <th className="p-3 text-right">Comissão (%)</th>
+                  <th className="p-3 text-right text-amber-600">Prêmio (%)</th>
                   <th className="p-3 text-right">Teto Nominal (T_j)</th>
                   <th className="p-3 text-right">Coef. Fluxo (w_j)</th>
                   <th className="p-3">Regra / Exceção Vinculada</th>
@@ -11570,16 +12516,36 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
           <div className="w-20 h-20 bg-slate-50 rounded-full flex items-center justify-center mb-6">
             <Workflow className="w-10 h-10 text-slate-300" />
           </div>
-          <h3 className="text-lg font-bold text-slate-900 mb-2">Simule ou Selecione uma Venda</h3>
-          <p className="text-slate-500 max-w-sm mb-6">
-            O detalhamento do rateio em cascata (waterfall) é gerado após a simulação de comissão de uma proposta.
+          <h3 className="text-lg font-bold text-slate-900 mb-2">Simule, Selecione ou Importe uma Planilha</h3>
+          <p className="text-slate-500 max-w-md mb-6">
+            O detalhamento do rateio em cascata (waterfall) é gerado após a simulação de uma proposta ou diretamente pelo upload de uma Planilha Webropay (.xlsx) ou Planilha Modelo.
           </p>
-          <button 
-            onClick={() => setView('extract')}
-            className="px-6 py-2 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-100"
-          >
-            Iniciar Extração
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => rateioSheetInputRef.current?.click()}
+              disabled={isImportingRateioSheet}
+              className="flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold transition-all shadow-lg shadow-emerald-100 whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
+            >
+              {isImportingRateioSheet ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+              {isImportingRateioSheet ? 'Processando Planilha...' : 'Upload Planilha Rateio'}
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadRateioTemplate}
+              className="flex items-center gap-2 px-5 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-sm font-bold transition-all shadow-sm whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+              Baixar Planilha Modelo (.xlsx)
+            </button>
+            <button 
+              type="button"
+              onClick={() => setView('extract')}
+              className="px-5 py-2.5 bg-indigo-600 text-white rounded-xl text-sm font-bold hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-100 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Iniciar Extração
+            </button>
+          </div>
         </div>
       );
     }
@@ -11639,12 +12605,12 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
 
       if (result.id && user) {
         try {
-          await updateDoc(doc(db, 'entrada', result.id), {
+          await updateDoc(doc(db, 'entrada', result.id), cleanUndefinedForFirestore({
             valorTotalProposta: newVgv,
             baseCalculoComissao: baseVendaTotal,
             manual_waterfall: waterfall,
             updated_at: new Date().toISOString()
-          });
+          }));
         } catch (e) {
           console.error("Erro ao sincronizar proposta reajustada no banco:", e);
         }
@@ -11654,11 +12620,92 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
     };
 
     const currentEmp = empreendimentos.find(e => e.nome === result?.property.empreendimento);
+    const baseVendaRateio = getBaseVendaForProposal(result);
     const sumCargosVgv = commissionedParties.reduce((acc, p) => acc + (Number(p.percentage) || 0), 0);
-    const sumCargosPremio = commissionedParties.reduce((acc, p) => acc + (Number((p as any).taxaPremio) || 0), 0);
+    const sumCargosPremio = commissionedParties.reduce((acc, p) => acc + (Number(p.taxaPremio) || 0), 0);
+    const sumCargosVgvValor = commissionedParties.reduce((acc, p) => acc + getPartyComissaoValor(p, baseVendaRateio), 0);
+    const sumCargosPremioValor = commissionedParties.reduce((acc, p) => acc + getPartyPremioValor(p, baseVendaRateio), 0);
     const sumCargosPercentage = Number((sumCargosVgv + sumCargosPremio).toFixed(10));
     const hasCommissionMismatch = Math.abs(sumCargosPercentage - percentualComissao) > 0.01;
     const hasCoverageShortage = waterfallResult.saldoRestanteComissao > 0.01;
+
+    const applyGlobalPremioUpdate = (mode: 'PERCENTUAL' | 'VALOR', rawInput: string) => {
+      const parsed = rawInput === '' ? 0 : (parseFloat(rawInput) || 0);
+      const safeInput = Math.max(0, parsed);
+      const baseVenda = baseVendaRateio > 0 ? baseVendaRateio : (waterfallResult.vendaTotal > 0 ? waterfallResult.vendaTotal : (result?.valorTotalProposta || 0));
+
+      const targetPerc = mode === 'PERCENTUAL'
+        ? safeInput
+        : (baseVenda > 0 ? Number(((safeInput / baseVenda) * 100).toFixed(12)) : 0);
+      const targetValor = mode === 'VALOR'
+        ? safeInput
+        : (baseVenda > 0 ? Number(((safeInput / 100) * baseVenda).toFixed(2)) : 0);
+
+      let newParties = commissionedParties.map(p => ({ ...p }));
+      const premioRoleIdx = newParties.findIndex(p => {
+        const norm = (p.role || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+        return norm === 'premio';
+      });
+      const existingPremioIndices = newParties
+        .map((p, idx) => ((Number(p.taxaPremio) || 0) > 0 || (Number(p.premioValor) || 0) > 0 ? idx : -1))
+        .filter(idx => idx !== -1);
+
+      if (premioRoleIdx !== -1) {
+        if (targetPerc === 0 && targetValor === 0 && (Number(newParties[premioRoleIdx].percentage) || 0) === 0 && !(newParties[premioRoleIdx].name || '').trim()) {
+          newParties = newParties.filter((_, idx) => idx !== premioRoleIdx);
+        } else {
+          newParties[premioRoleIdx] = {
+            ...newParties[premioRoleIdx],
+            premioTipo: mode,
+            taxaPremio: targetPerc,
+            premioValor: targetValor
+          };
+        }
+      } else if (existingPremioIndices.length === 1) {
+        const targetIdx = existingPremioIndices[0];
+        newParties[targetIdx] = {
+          ...newParties[targetIdx],
+          premioTipo: mode,
+          taxaPremio: targetPerc,
+          premioValor: targetValor
+        };
+      } else if (existingPremioIndices.length > 1) {
+        const currentSumPerc = existingPremioIndices.reduce((acc, idx) => acc + (Number(newParties[idx].taxaPremio) || 0), 0);
+        const currentSumVal = existingPremioIndices.reduce((acc, idx) => acc + getPartyPremioValor(newParties[idx], baseVenda), 0);
+        existingPremioIndices.forEach(idx => {
+          const share = mode === 'VALOR'
+            ? (currentSumVal > 0 ? getPartyPremioValor(newParties[idx], baseVenda) / currentSumVal : (1 / existingPremioIndices.length))
+            : (currentSumPerc > 0 ? (Number(newParties[idx].taxaPremio) || 0) / currentSumPerc : (1 / existingPremioIndices.length));
+          const pVal = Number((targetValor * share).toFixed(2));
+          const pPerc = mode === 'VALOR'
+            ? (baseVenda > 0 ? Number(((pVal / baseVenda) * 100).toFixed(12)) : 0)
+            : Number((targetPerc * share).toFixed(12));
+          newParties[idx] = {
+            ...newParties[idx],
+            premioTipo: mode,
+            taxaPremio: pPerc,
+            premioValor: pVal
+          };
+        });
+      } else if (targetPerc > 0 || targetValor > 0) {
+        newParties.push({
+          role: 'Prêmio',
+          name: '',
+          percentage: 0,
+          comissaoTipo: 'PERCENTUAL',
+          comissaoValor: 0,
+          taxaPremio: targetPerc,
+          premioTipo: mode,
+          premioValor: targetValor,
+          deduction: 0
+        });
+      }
+
+      setCommissionedParties(newParties);
+      const nextSumRates = newParties.reduce((acc, cp) => acc + (Number(cp.percentage) || 0) + (Number(cp.taxaPremio) || 0), 0);
+      setPercentualComissao(Number(nextSumRates.toFixed(10)));
+      setIsManualRateio(false);
+    };
 
     const handleRecalculateAll = () => {
       if (result) {
@@ -11723,11 +12770,34 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
               Auditoria de Dedução em Cascata - Sistema R&J
             </p>
           </div>
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-2.5">
+            <button
+              type="button"
+              onClick={() => rateioSheetInputRef.current?.click()}
+              disabled={isImportingRateioSheet}
+              className="flex items-center gap-2 px-4 py-2 bg-white border border-indigo-200 text-indigo-700 rounded-xl text-xs font-bold hover:bg-indigo-50 transition-all shadow-sm whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
+              title="Importar Planilha Webropay (.xlsx) ou Planilha Modelo (.xlsx/.csv) para gerar o rateio"
+            >
+              {isImportingRateioSheet ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Upload className="w-4 h-4" />
+              )}
+              {isImportingRateioSheet ? 'IMPORTANDO...' : 'UPLOAD PLANILHA'}
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadRateioTemplate}
+              className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl text-xs font-bold hover:bg-slate-50 transition-all shadow-sm whitespace-nowrap shrink-0 cursor-pointer"
+              title="Baixar planilha modelo (.xlsx) com abas de Parcelas, Cargos e Instruções"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+              PLANILHA MODELO (.XLSX)
+            </button>
             <button 
               onClick={saveToFirestore}
               disabled={isSaving}
-              className={`flex items-center gap-2 px-4 py-2 text-white rounded-xl text-xs font-bold transition-all shadow-sm ${
+              className={`flex items-center gap-2 px-4 py-2 text-white rounded-xl text-xs font-bold transition-all shadow-sm whitespace-nowrap shrink-0 ${
                 saveStatus === 'success'
                   ? 'bg-emerald-600 shadow-md ring-2 ring-emerald-400'
                   : isSaving 
@@ -11746,7 +12816,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
             </button>
             <button 
               onClick={() => setIsEditingRateio(prev => !prev)}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-sm border ${
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-sm border whitespace-nowrap shrink-0 ${
                 isEditingRateio 
                   ? 'bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700 active:scale-[0.98]' 
                   : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 active:scale-[0.98]'
@@ -11758,7 +12828,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
             <button 
               onClick={handleRecalculateAll}
               disabled={isRecalculating}
-              className={`flex items-center gap-2 px-4 py-2 text-white rounded-xl text-xs font-bold transition-all shadow-sm ${
+              className={`flex items-center gap-2 px-4 py-2 text-white rounded-xl text-xs font-bold transition-all shadow-sm whitespace-nowrap shrink-0 ${
                 isRecalculating ? 'bg-indigo-400 cursor-not-allowed shadow-none' : 'bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98]'
               }`}
             >
@@ -11771,21 +12841,21 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
             </button>
             <button 
               onClick={() => printRateio(waterfallResult)}
-              className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-600 rounded-xl text-xs font-bold hover:bg-slate-50 transition-all shadow-sm"
+              className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-600 rounded-xl text-xs font-bold hover:bg-slate-50 transition-all shadow-sm whitespace-nowrap shrink-0"
             >
               <Printer className="w-4 h-4" />
               IMPRIMIR RATEIO
             </button>
             <button 
               onClick={() => exportRateioToCSV(waterfallResult)}
-              className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-600 rounded-xl text-xs font-bold hover:bg-slate-50 transition-all shadow-sm"
+              className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-600 rounded-xl text-xs font-bold hover:bg-slate-50 transition-all shadow-sm whitespace-nowrap shrink-0"
             >
               <Download className="w-4 h-4" />
               EXPORTAR CSV
             </button>
             <button 
               onClick={() => exportRateioToICS(waterfallResult)}
-              className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-600 rounded-xl text-xs font-bold hover:bg-slate-50 transition-all shadow-sm"
+              className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-600 rounded-xl text-xs font-bold hover:bg-slate-50 transition-all shadow-sm whitespace-nowrap shrink-0"
               title="Exportar parcelas de comissão como arquivo de calendário (.ics)"
             >
               <Calendar className="w-4 h-4" />
@@ -11794,7 +12864,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
             <button 
               onClick={() => exportRateioToWebropay(waterfallResult)}
               disabled={isExportingWebropay}
-              className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm active:scale-[0.98] disabled:bg-emerald-400"
+              className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm active:scale-[0.98] disabled:bg-emerald-400 whitespace-nowrap shrink-0"
               title="Gerar Planilha Webropay modelo contrato (.xlsx) com abas Beneficiários e Pagador"
             >
               {isExportingWebropay ? (
@@ -11806,6 +12876,43 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
             </button>
           </div>
         </header>
+
+        {rateioSpreadsheetNotice && (
+          <div className="bg-emerald-50/80 border border-emerald-200 rounded-2xl p-4 flex items-start justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <FileSpreadsheet className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-xs font-bold text-emerald-900">
+                  Rateio gerado via planilha: {rateioSpreadsheetNotice.fileName}
+                </p>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-emerald-800 font-mono tabular-nums">
+                  <span>{rateioSpreadsheetNotice.parcelasCount} linha(s) de parcelas</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{rateioSpreadsheetNotice.cargosCount} cargo(s)</span>
+                  <span aria-hidden="true">·</span>
+                  <span>VGV {rateioSpreadsheetNotice.vgv.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Comissão {rateioSpreadsheetNotice.comissaoPct.toFixed(2)}%</span>
+                </div>
+                {rateioSpreadsheetNotice.warnings.length > 0 && (
+                  <ul className="text-[11px] text-amber-800 space-y-0.5 pt-1">
+                    {rateioSpreadsheetNotice.warnings.map((w, wIdx) => (
+                      <li key={wIdx}>• {w}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRateioSpreadsheetNotice(null)}
+              className="p-1 text-emerald-700 hover:bg-emerald-100 rounded-lg transition-colors"
+              title="Fechar aviso"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
 
         {/* Resumos Globais e Alertas */}
         <div className="space-y-4">
@@ -11881,8 +12988,42 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                     title="Editar valor nominal em R$ da Comissão Global"
                   />
                 </div>
-                <div className="text-[10px] text-slate-500 font-mono mt-2 flex flex-wrap items-center justify-between gap-1 bg-slate-50 px-2 py-1 rounded-lg border border-slate-100" title="Taxa da Comissão Global = Soma do Perc. VGV + Taxa Prêmio">
-                  <span>VGV: <strong className="text-indigo-600">{sumCargosVgv.toFixed(2)}%</strong></span>
+
+                <div className="mt-2.5 pt-2.5 border-t border-slate-100">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] font-bold text-amber-600 uppercase tracking-widest">Prêmio</span>
+                    <div className="flex items-center gap-1 bg-amber-50 px-2 py-0.5 rounded-lg border border-amber-200" title="Percentual do Prêmio sobre o VGV (%)">
+                      <span className="text-[10px] font-bold text-amber-600">%</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={sumCargosPremio === 0 ? '' : Number(sumCargosPremio.toFixed(6))}
+                        placeholder="0.00"
+                        onChange={(e) => applyGlobalPremioUpdate('PERCENTUAL', e.target.value)}
+                        onBlur={handleRecalculateAll}
+                        className="w-20 text-xs font-bold font-mono text-amber-700 bg-transparent text-right outline-none placeholder:text-amber-300"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 mt-1.5">
+                    <span className="text-xs font-bold text-amber-500">R$</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={sumCargosPremioValor === 0 ? '' : Number(sumCargosPremioValor.toFixed(2))}
+                      placeholder="0,00"
+                      onChange={(e) => applyGlobalPremioUpdate('VALOR', e.target.value)}
+                      onBlur={handleRecalculateAll}
+                      className="w-full text-sm font-bold font-mono text-amber-700 bg-amber-50/70 border border-amber-200 rounded-lg px-2 py-1 focus:border-amber-400 focus:bg-white outline-none placeholder:text-amber-300"
+                      title="Editar valor nominal em R$ do Prêmio"
+                    />
+                  </div>
+                </div>
+
+                <div className="text-[10px] text-slate-500 font-mono mt-2 flex flex-wrap items-center justify-between gap-1 bg-slate-50 px-2 py-1 rounded-lg border border-slate-100" title="Taxa da Comissão Global = Soma da Comissão + Prêmio">
+                  <span>Comissão: <strong className="text-indigo-600">{sumCargosVgv.toFixed(2)}%</strong></span>
                   <span className="text-slate-300">+</span>
                   <span>Prêmio: <strong className="text-amber-600">{sumCargosPremio.toFixed(2)}%</strong></span>
                   <span className="text-slate-300">=</span>
@@ -11903,6 +13044,15 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                 }
                 return null;
               })()}
+              <button
+                type="button"
+                onClick={handleSyncWithEmpreendimento}
+                className="mt-3 w-full flex items-center justify-center gap-1.5 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-xl text-[10px] font-bold transition-all cursor-pointer"
+                title="Sincronizar taxas, prêmios e cargos configurados no cadastro do empreendimento"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Sincronizar Taxas e Cargos
+              </button>
             </div>
 
             <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 flex flex-col justify-center">
@@ -11980,7 +13130,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                     <div>
                       <h5 className="text-xs font-bold text-red-800 uppercase tracking-wider">Divergência de Percentuais</h5>
                       <p className="text-xs text-red-700 mt-1">
-                        A soma do Perc. VGV (<strong>{sumCargosVgv.toFixed(2)}%</strong>) + Taxa Prêmio (<strong>{sumCargosPremio.toFixed(2)}%</strong>) = <strong>{sumCargosPercentage.toFixed(2)}%</strong> diverge da Taxa da Comissão Global contratada (<strong>{percentualComissao.toFixed(2)}%</strong>).
+                        A soma da Comissão (<strong>{sumCargosVgv.toFixed(2)}%</strong>) + Prêmio (<strong>{sumCargosPremio.toFixed(2)}%</strong>) = <strong>{sumCargosPercentage.toFixed(2)}%</strong> diverge da Taxa da Comissão Global contratada (<strong>{percentualComissao.toFixed(2)}%</strong>).
                       </p>
                     </div>
                   </div>
@@ -12049,13 +13199,24 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
             </button>
           </div>
           {rateioTab === 'cargos' && (
-            <button
-              onClick={() => setShowCargosFillableModal(true)}
-              className="mb-3 flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-xl text-xs font-bold transition-all shadow-sm active:scale-[0.98]"
-            >
-              <Maximize2 className="w-3.5 h-3.5" />
-              Preencher em Janela
-            </button>
+            <div className="mb-3 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSyncWithEmpreendimento}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold transition-all shadow-sm active:scale-[0.98] cursor-pointer"
+                title="Puxar taxas, prêmios e cargos configurados no empreendimento"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Sincronizar c/ Empreendimento
+              </button>
+              <button
+                onClick={() => setShowCargosFillableModal(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-xl text-xs font-bold transition-all shadow-sm active:scale-[0.98]"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                Preencher em Janela
+              </button>
+            </div>
           )}
           {rateioTab === 'especialista' && (
             <button
@@ -12089,8 +13250,8 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-100">
                     <th className="p-4 text-[10px] font-bold text-slate-400 uppercase">Cargo</th>
-                    <th className="p-4 text-[10px] font-bold text-slate-400 uppercase w-32 text-center">Perc. VGV (%)</th>
-                    <th className="p-4 text-[10px] font-bold text-amber-600 uppercase w-32 text-center">Taxa Prêmio (%)</th>
+                    <th className="p-4 text-[10px] font-bold text-slate-500 uppercase w-44 text-center">Comissão</th>
+                    <th className="p-4 text-[10px] font-bold text-amber-600 uppercase w-44 text-center">Prêmio</th>
                     <th className="p-4 text-[10px] font-bold text-slate-400 uppercase w-32 text-center">Perc. Parcela (%)</th>
                     <th className="p-4 text-[10px] font-bold text-slate-400 uppercase">Nomes (separados por vírgula)</th>
                     <th className="p-4 text-[10px] font-bold text-slate-400 uppercase w-24 text-center">Qtd. Part.</th>
@@ -12102,8 +13263,12 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                   {commissionedParties.map((p, idx) => {
                     const names = p.name ? p.name.split(',').map(n => n.trim()).filter(Boolean) : [];
                     const count = names.length > 0 ? names.length : 1;
-                    const isHidden = !!(p as any).hideAndSum;
+                    const isHidden = !!p.hideAndSum;
                     const isImob = p.role.toLowerCase().trim() === 'imobiliária' || p.role.toLowerCase().trim() === 'imobiliaria';
+                    const comissaoTipo = p.comissaoTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+                    const premioTipo = p.premioTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+                    const comissaoValorPreview = getPartyComissaoValor(p, baseVendaRateio);
+                    const premioValorPreview = getPartyPremioValor(p, baseVendaRateio);
                     return (
                       <tr key={idx} className={`transition-colors ${isHidden ? 'bg-amber-50/20 hover:bg-amber-50/40 text-slate-500' : 'hover:bg-slate-50'}`}>
                         <td className="p-4">
@@ -12132,37 +13297,110 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                           </div>
                         </td>
                         <td className="p-4">
-                          <input 
-                            type="number"
-                            step="0.01"
-                            value={p.percentage ?? ''}
-                            onChange={(e) => {
-                              const newParties = [...commissionedParties];
-                              newParties[idx].percentage = parseFloat(e.target.value) || 0;
-                              setCommissionedParties(newParties);
-                              const sumRates = newParties.reduce((acc, cp) => acc + (Number(cp.percentage) || 0) + (Number((cp as any).taxaPremio) || 0), 0);
-                              setPercentualComissao(Number(sumRates.toFixed(10)));
-                            }}
-                            className="w-full text-xs font-mono text-center text-indigo-600 bg-slate-50 rounded-lg border border-slate-100 py-1 focus:border-indigo-300 focus:bg-white outline-none"
-                          />
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center bg-slate-50 rounded-lg border border-slate-200 focus-within:border-indigo-400 focus-within:bg-white overflow-hidden">
+                              <div className="flex shrink-0 border-r border-slate-200 bg-slate-100/80 p-0.5 gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchPartyMode(idx, 'comissao', 'PERCENTUAL')}
+                                  className={`px-1.5 py-0.5 text-[10px] font-bold rounded transition-all cursor-pointer ${
+                                    comissaoTipo === 'PERCENTUAL'
+                                      ? 'bg-indigo-600 text-white shadow-xs'
+                                      : 'text-slate-500 hover:text-slate-700'
+                                  }`}
+                                  title="Inserir Comissão em percentual (%)"
+                                >
+                                  %
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchPartyMode(idx, 'comissao', 'VALOR')}
+                                  className={`px-1.5 py-0.5 text-[10px] font-bold rounded transition-all cursor-pointer ${
+                                    comissaoTipo === 'VALOR'
+                                      ? 'bg-indigo-600 text-white shadow-xs'
+                                      : 'text-slate-500 hover:text-slate-700'
+                                  }`}
+                                  title="Inserir Comissão em valor (R$)"
+                                >
+                                  R$
+                                </button>
+                              </div>
+                              <input 
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={
+                                  comissaoTipo === 'VALOR'
+                                    ? (p.comissaoValor === 0 || p.comissaoValor === undefined ? '' : p.comissaoValor)
+                                    : (p.percentage === 0 || p.percentage === undefined ? '' : p.percentage)
+                                }
+                                placeholder={comissaoTipo === 'VALOR' ? '0,00' : '0.00'}
+                                title={comissaoTipo === 'VALOR' ? 'Comissão do cargo em R$' : 'Comissão do cargo sobre o VGV (%)'}
+                                onChange={(e) => handlePartyComissaoChange(idx, e.target.value)}
+                                className="w-full min-w-[68px] text-xs font-mono text-right px-2 py-1 text-indigo-600 bg-transparent outline-none"
+                              />
+                            </div>
+                            {baseVendaRateio > 0 && (
+                              <span className="text-[9px] font-mono text-slate-400 text-right px-1">
+                                {comissaoTipo === 'VALOR'
+                                  ? `≈ ${(Number(p.percentage) || 0).toFixed(2)}%`
+                                  : comissaoValorPreview.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="p-4">
-                          <input 
-                            type="number"
-                            step="0.01"
-                            value={(p as any).taxaPremio === 0 || (p as any).taxaPremio === undefined ? '' : (p as any).taxaPremio}
-                            placeholder="0,00"
-                            title="Taxa prêmio do cargo sobre o VGV (%)"
-                            onChange={(e) => {
-                              const newParties = [...commissionedParties];
-                              const val = e.target.value === '' ? 0 : parseFloat(e.target.value);
-                              (newParties[idx] as any).taxaPremio = isNaN(val) ? 0 : val;
-                              setCommissionedParties(newParties);
-                              const sumRates = newParties.reduce((acc, cp) => acc + (Number(cp.percentage) || 0) + (Number((cp as any).taxaPremio) || 0), 0);
-                              setPercentualComissao(Number(sumRates.toFixed(10)));
-                            }}
-                            className="w-full text-xs font-mono text-center placeholder:text-slate-300 text-amber-600 bg-slate-50 rounded-lg border border-slate-200 py-1 focus:border-amber-400 focus:bg-white outline-none"
-                          />
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center bg-slate-50 rounded-lg border border-slate-200 focus-within:border-amber-400 focus-within:bg-white overflow-hidden">
+                              <div className="flex shrink-0 border-r border-slate-200 bg-slate-100/80 p-0.5 gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchPartyMode(idx, 'premio', 'PERCENTUAL')}
+                                  className={`px-1.5 py-0.5 text-[10px] font-bold rounded transition-all cursor-pointer ${
+                                    premioTipo === 'PERCENTUAL'
+                                      ? 'bg-amber-600 text-white shadow-xs'
+                                      : 'text-slate-500 hover:text-slate-700'
+                                  }`}
+                                  title="Inserir Prêmio em percentual (%)"
+                                >
+                                  %
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchPartyMode(idx, 'premio', 'VALOR')}
+                                  className={`px-1.5 py-0.5 text-[10px] font-bold rounded transition-all cursor-pointer ${
+                                    premioTipo === 'VALOR'
+                                      ? 'bg-amber-600 text-white shadow-xs'
+                                      : 'text-slate-500 hover:text-slate-700'
+                                  }`}
+                                  title="Inserir Prêmio em valor (R$)"
+                                >
+                                  R$
+                                </button>
+                              </div>
+                              <input 
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={
+                                  premioTipo === 'VALOR'
+                                    ? (p.premioValor === 0 || p.premioValor === undefined ? '' : p.premioValor)
+                                    : (p.taxaPremio === 0 || p.taxaPremio === undefined ? '' : p.taxaPremio)
+                                }
+                                placeholder="0,00"
+                                title={premioTipo === 'VALOR' ? 'Prêmio do cargo em R$' : 'Prêmio do cargo sobre o VGV (%)'}
+                                onChange={(e) => handlePartyPremioChange(idx, e.target.value)}
+                                className="w-full min-w-[68px] text-xs font-mono text-right placeholder:text-slate-300 text-amber-600 bg-transparent outline-none px-2 py-1"
+                              />
+                            </div>
+                            {baseVendaRateio > 0 && (Number(p.taxaPremio) > 0 || Number(p.premioValor) > 0) && (
+                              <span className="text-[9px] font-mono text-amber-600/80 text-right px-1">
+                                {premioTipo === 'VALOR'
+                                  ? `≈ ${(Number(p.taxaPremio) || 0).toFixed(2)}%`
+                                  : premioValorPreview.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="p-4">
                           <input 
@@ -12282,22 +13520,37 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                 </tbody>
                 <tfoot>
                   <tr className="bg-slate-50/80 font-bold border-t border-slate-200 text-xs">
-                    <td className="p-4 text-slate-600">Total / Soma das Alíquotas:</td>
+                    <td className="p-4 text-slate-600">Totais (Comissão e Prêmio):</td>
                     <td className="p-4 text-center font-mono text-indigo-700 font-bold">
-                      {sumCargosVgv.toFixed(2)}%
+                      <div>{sumCargosVgv.toFixed(2)}%</div>
+                      {baseVendaRateio > 0 && (
+                        <div className="text-[10px] font-medium text-indigo-500 mt-0.5">
+                          {sumCargosVgvValor.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                        </div>
+                      )}
                     </td>
                     <td className="p-4 text-center font-mono text-amber-700 font-bold">
-                      {sumCargosPremio.toFixed(2)}%
+                      <div>{sumCargosPremio.toFixed(2)}%</div>
+                      {baseVendaRateio > 0 && (
+                        <div className="text-[10px] font-medium text-amber-600 mt-0.5">
+                          {sumCargosPremioValor.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                        </div>
+                      )}
                     </td>
                     <td colSpan={5} className="p-4 text-slate-500 text-[11px] font-medium">
-                      Taxa da Comissão Global (Perc. VGV + Taxa Prêmio): <strong className="font-mono text-slate-900">{sumCargosPercentage.toFixed(2)}%</strong>
+                      Comissão Global (Comissão + Prêmio): <strong className="font-mono text-slate-900">{sumCargosPercentage.toFixed(2)}%</strong>
+                      {baseVendaRateio > 0 && (
+                        <span className="ml-2 font-mono text-slate-700">
+                          ({(sumCargosVgvValor + sumCargosPremioValor).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})
+                        </span>
+                      )}
                     </td>
                   </tr>
                 </tfoot>
               </table>
               <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-center">
                 <button 
-                  onClick={() => setCommissionedParties([...commissionedParties, { role: 'Novo Cargo', name: '', percentage: 0, taxaPremio: 0, deduction: 0 }])}
+                  onClick={() => setCommissionedParties([...commissionedParties, { role: 'Novo Cargo', name: '', percentage: 0, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 }])}
                   className="flex items-center gap-2 px-4 py-2 bg-indigo-50 text-indigo-600 rounded-xl text-[10px] font-bold hover:bg-indigo-100 transition-all"
                 >
                   <Plus className="w-3 h-3" />
@@ -12327,7 +13580,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                           <div className="flex items-center gap-1">
                             <span className="text-[10px] font-bold text-indigo-600 font-mono bg-indigo-50 px-2 py-0.5 rounded">{p.percentage.toFixed(2)}%</span>
                             {p.taxaPremio !== undefined && p.taxaPremio > 0 && (
-                              <span className="text-[10px] font-bold text-amber-700 font-mono bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200" title="Taxa Prêmio sobre o VGV">
+                              <span className="text-[10px] font-bold text-amber-700 font-mono bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200" title="Prêmio sobre o VGV">
                                 Prêmio: {p.taxaPremio.toFixed(2)}%
                               </span>
                             )}
@@ -12529,61 +13782,12 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
 
             {/* Tabela de Credenciais dos Participantes na Venda */}
             {(() => {
-              const activeParticipantsList: Array<{
-                nome: string;
-                apelido: string;
-                cpf: string;
-                creci: string;
-                cargo: string;
-              }> = [];
-
-              const activeParties = (commissionedParties || []).filter((p: any) => {
-                if (p.hideAndSum) return false;
-                const rLower = (p.role || '').toLowerCase().trim();
-                if (rLower === 'imobiliária' || rLower === 'imobiliaria') return false;
-                return p.name && p.name.trim() !== '' && !p.name.includes('___');
-              });
-
-              activeParties.forEach((p: any) => {
-                const names = p.name.split(',');
-                names.forEach((n: string) => {
-                  const nameTrimmed = n.trim();
-                  if (!nameTrimmed) return;
-
-                  const existing = activeParticipantsList.find(ap => ap.nome.toLowerCase().trim() === nameTrimmed.toLowerCase());
-                  if (existing) {
-                    const currentRoles = existing.cargo.split(',').map((r: string) => r.trim().toLowerCase());
-                    if (p.role && !currentRoles.includes(p.role.trim().toLowerCase())) {
-                      existing.cargo = `${existing.cargo}, ${p.role.trim()}`;
-                    }
-                    return;
-                  }
-
-                  const match = cargos.find(c => 
-                    (c.nome && c.nome.toLowerCase().trim() === nameTrimmed.toLowerCase()) ||
-                    (c.apelido && c.apelido.toLowerCase().trim() === nameTrimmed.toLowerCase())
-                  ) || cargos.find(c => 
-                    c.nome && c.nome.toLowerCase().trim().startsWith(nameTrimmed.toLowerCase())
-                  );
-
-                  if (match) {
-                    activeParticipantsList.push({
-                      nome: match.nome,
-                      apelido: match.apelido || nameTrimmed.split(' ')[0],
-                      cpf: match.cpf_cnpj || '-',
-                      creci: match.creci || '-',
-                      cargo: p.role || match.cargo
-                    });
-                  } else {
-                    activeParticipantsList.push({
-                      nome: nameTrimmed,
-                      apelido: nameTrimmed.split(' ')[0],
-                      cpf: '-',
-                      creci: '-',
-                      cargo: p.role
-                    });
-                  }
-                });
+              const { participants: activeParticipantsList } = resolveCredenciaisParticipantes({
+                data: result,
+                cargosList: cargos,
+                liveCommissionedParties: commissionedParties,
+                activeResultId: result?.id,
+                overrideParties: commissionedParties
               });
 
               return (
@@ -12727,8 +13931,10 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                           <Edit2 className="w-4 h-4" />
                         </button>
                         <button
-                          onClick={() => deleteEmpreendimento(emp.id)}
-                          className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
+                          type="button"
+                          onClick={() => deleteEmpreendimento(emp)}
+                          className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
+                          title="Excluir Empreendimento"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -12916,14 +14122,17 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                           <thead>
                             <tr className="bg-slate-50 text-slate-400 font-bold uppercase tracking-wider text-[9px] border-b border-slate-100">
                               <th className="p-2.5 pl-3">Cargo</th>
-                              <th className="p-2.5 w-28 text-center">Perc. VGV (%)</th>
-                              <th className="p-2.5 w-28 text-center text-amber-600">Taxa Prêmio (%)</th>
+                              <th className="p-2.5 w-36 text-center">Comissão</th>
+                              <th className="p-2.5 w-36 text-center text-amber-600">Prêmio</th>
                               <th className="p-2.5">Nome (Opcional)</th>
                               <th className="p-2.5 w-10 text-center"></th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
-                            {empreendimentoForm.modelo_rateio.map((item, idx) => (
+                            {empreendimentoForm.modelo_rateio.map((item, idx) => {
+                              const cTipo = item.comissao_tipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+                              const pTipo = item.premio_tipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+                              return (
                               <tr key={idx} className="hover:bg-white transition-colors">
                                 <td className="p-2">
                                   <input 
@@ -12936,24 +14145,80 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                                   />
                                 </td>
                                 <td className="p-2">
-                                  <input 
-                                    type="number"
-                                    step="0.01"
-                                    value={item.taxa_comissao ?? ''}
-                                    onChange={(e) => updateModeloRateio(idx, 'taxa_comissao', parseFloat(e.target.value) || 0)}
-                                    className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-mono text-center text-indigo-600 outline-none focus:border-indigo-500"
-                                    placeholder="0.00"
-                                  />
+                                  <div className="flex items-center bg-white border border-slate-200 rounded-lg focus-within:border-indigo-500 overflow-hidden">
+                                    <div className="flex shrink-0 border-r border-slate-200 bg-slate-50 p-0.5 gap-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => updateModeloRateio(idx, 'comissao_tipo', 'PERCENTUAL')}
+                                        className={`px-1 py-0.5 text-[9px] font-bold rounded transition-all ${cTipo === 'PERCENTUAL' ? 'bg-indigo-600 text-white' : 'text-slate-500'}`}
+                                        title="Comissão em %"
+                                      >
+                                        %
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => updateModeloRateio(idx, 'comissao_tipo', 'VALOR')}
+                                        className={`px-1 py-0.5 text-[9px] font-bold rounded transition-all ${cTipo === 'VALOR' ? 'bg-indigo-600 text-white' : 'text-slate-500'}`}
+                                        title="Comissão em R$"
+                                      >
+                                        R$
+                                      </button>
+                                    </div>
+                                    <input 
+                                      type="number"
+                                      step="0.01"
+                                      min="0"
+                                      value={
+                                        cTipo === 'VALOR'
+                                          ? (item.valor_comissao === 0 || item.valor_comissao === undefined ? '' : item.valor_comissao)
+                                          : (item.taxa_comissao ?? '')
+                                      }
+                                      onChange={(e) => {
+                                        const v = e.target.value === '' ? 0 : (parseFloat(e.target.value) || 0);
+                                        updateModeloRateio(idx, cTipo === 'VALOR' ? 'valor_comissao' : 'taxa_comissao', v);
+                                      }}
+                                      className="w-full px-2 py-1.5 bg-transparent text-xs font-mono text-right text-indigo-600 outline-none"
+                                      placeholder={cTipo === 'VALOR' ? '0,00' : '0.00'}
+                                    />
+                                  </div>
                                 </td>
                                 <td className="p-2">
-                                  <input 
-                                    type="number"
-                                    step="0.01"
-                                    value={item.taxa_premio === 0 || item.taxa_premio === undefined ? '' : item.taxa_premio}
-                                    onChange={(e) => updateModeloRateio(idx, 'taxa_premio', e.target.value === '' ? 0 : (parseFloat(e.target.value) || 0))}
-                                    className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-mono text-center text-amber-600 outline-none focus:border-amber-400"
-                                    placeholder="0.00"
-                                  />
+                                  <div className="flex items-center bg-white border border-slate-200 rounded-lg focus-within:border-amber-400 overflow-hidden">
+                                    <div className="flex shrink-0 border-r border-slate-200 bg-slate-50 p-0.5 gap-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => updateModeloRateio(idx, 'premio_tipo', 'PERCENTUAL')}
+                                        className={`px-1 py-0.5 text-[9px] font-bold rounded transition-all ${pTipo === 'PERCENTUAL' ? 'bg-amber-600 text-white' : 'text-slate-500'}`}
+                                        title="Prêmio em %"
+                                      >
+                                        %
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => updateModeloRateio(idx, 'premio_tipo', 'VALOR')}
+                                        className={`px-1 py-0.5 text-[9px] font-bold rounded transition-all ${pTipo === 'VALOR' ? 'bg-amber-600 text-white' : 'text-slate-500'}`}
+                                        title="Prêmio em R$"
+                                      >
+                                        R$
+                                      </button>
+                                    </div>
+                                    <input 
+                                      type="number"
+                                      step="0.01"
+                                      min="0"
+                                      value={
+                                        pTipo === 'VALOR'
+                                          ? (item.valor_premio === 0 || item.valor_premio === undefined ? '' : item.valor_premio)
+                                          : (item.taxa_premio === 0 || item.taxa_premio === undefined ? '' : item.taxa_premio)
+                                      }
+                                      onChange={(e) => {
+                                        const v = e.target.value === '' ? 0 : (parseFloat(e.target.value) || 0);
+                                        updateModeloRateio(idx, pTipo === 'VALOR' ? 'valor_premio' : 'taxa_premio', v);
+                                      }}
+                                      className="w-full px-2 py-1.5 bg-transparent text-xs font-mono text-right text-amber-600 outline-none"
+                                      placeholder={pTipo === 'VALOR' ? '0,00' : '0.00'}
+                                    />
+                                  </div>
                                 </td>
                                 <td className="p-2">
                                   <input 
@@ -12974,20 +14239,37 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                                   </button>
                                 </td>
                               </tr>
-                            ))}
+                              );
+                            })}
                           </tbody>
                           <tfoot>
                             {(() => {
-                              const empSumVgv = (empreendimentoForm.modelo_rateio || []).reduce((acc, it) => acc + (Number(it.taxa_comissao) || 0), 0);
-                              const empSumPremio = (empreendimentoForm.modelo_rateio || []).reduce((acc, it) => acc + (Number(it.taxa_premio) || 0), 0);
+                              const empSumVgv = (empreendimentoForm.modelo_rateio || []).reduce((acc, it) => acc + (it.comissao_tipo === 'VALOR' ? 0 : (Number(it.taxa_comissao) || 0)), 0);
+                              const empSumVgvVal = (empreendimentoForm.modelo_rateio || []).reduce((acc, it) => acc + (it.comissao_tipo === 'VALOR' ? (Number(it.valor_comissao) || 0) : 0), 0);
+                              const empSumPremio = (empreendimentoForm.modelo_rateio || []).reduce((acc, it) => acc + (it.premio_tipo === 'VALOR' ? 0 : (Number(it.taxa_premio) || 0)), 0);
+                              const empSumPremioVal = (empreendimentoForm.modelo_rateio || []).reduce((acc, it) => acc + (it.premio_tipo === 'VALOR' ? (Number(it.valor_premio) || 0) : 0), 0);
                               const empSumGlobal = empSumVgv + empSumPremio;
+                              const empSumGlobalVal = empSumVgvVal + empSumPremioVal;
                               return (
                                 <tr className="bg-slate-50 border-t border-slate-200 font-bold text-[11px]">
                                   <td className="p-2.5 pl-3 text-slate-600">Totais:</td>
-                                  <td className="p-2.5 text-center font-mono text-indigo-700">{empSumVgv.toFixed(2)}%</td>
-                                  <td className="p-2.5 text-center font-mono text-amber-700">{empSumPremio.toFixed(2)}%</td>
+                                  <td className="p-2.5 text-center font-mono text-indigo-700">
+                                    <div>{empSumVgv.toFixed(2)}%</div>
+                                    {empSumVgvVal > 0 && (
+                                      <div className="text-[10px] text-indigo-500">+{empSumVgvVal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</div>
+                                    )}
+                                  </td>
+                                  <td className="p-2.5 text-center font-mono text-amber-700">
+                                    <div>{empSumPremio.toFixed(2)}%</div>
+                                    {empSumPremioVal > 0 && (
+                                      <div className="text-[10px] text-amber-600">+{empSumPremioVal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</div>
+                                    )}
+                                  </td>
                                   <td colSpan={2} className="p-2.5 text-slate-500 font-medium">
                                     Comissão Global: <strong className="font-mono text-slate-900">{empSumGlobal.toFixed(2)}%</strong>
+                                    {empSumGlobalVal > 0 && (
+                                      <strong className="font-mono text-slate-900 ml-1">+ {empSumGlobalVal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</strong>
+                                    )}
                                   </td>
                                 </tr>
                               );
@@ -13000,21 +14282,38 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                 </div>
               </div>
 
-              <div className="p-6 bg-slate-50 flex items-center justify-end gap-3">
-                <button
-                  onClick={() => setShowEmpreendimentoModal(false)}
-                  className="px-6 py-2.5 text-slate-500 font-semibold hover:text-slate-700 transition-all text-sm"
-                >
-                  Cancelar
-                </button>
-                <button
-                  onClick={saveEmpreendimento}
-                  disabled={isLoadingEmpreendimentos}
-                  className="flex items-center gap-2 px-8 py-2.5 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-100 disabled:opacity-50"
-                >
-                  {isLoadingEmpreendimentos && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {editingEmpreendimento ? 'Salvar Alterações' : 'Cadastrar Empreendimento'}
-                </button>
+              <div className="p-6 bg-slate-50 flex items-center justify-between gap-3">
+                <div>
+                  {editingEmpreendimento && (
+                    <button
+                      type="button"
+                      onClick={() => deleteEmpreendimento(editingEmpreendimento)}
+                      disabled={isLoadingEmpreendimentos || isDeletingEmpreendimento}
+                      className="flex items-center gap-2 px-4 py-2.5 text-red-600 hover:bg-red-50 border border-red-200 rounded-xl font-semibold transition-all text-sm disabled:opacity-50"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      Excluir
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowEmpreendimentoModal(false)}
+                    className="px-6 py-2.5 text-slate-500 font-semibold hover:text-slate-700 transition-all text-sm"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={saveEmpreendimento}
+                    disabled={isLoadingEmpreendimentos}
+                    className="flex items-center gap-2 px-8 py-2.5 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-100 disabled:opacity-50"
+                  >
+                    {isLoadingEmpreendimentos && <Loader2 className="w-4 h-4 animate-spin" />}
+                    {editingEmpreendimento ? 'Salvar Alterações' : 'Cadastrar Empreendimento'}
+                  </button>
+                </div>
               </div>
             </motion.div>
           </div>
@@ -13132,8 +14431,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
         throw new Error(errorData.error || `Erro HTTP ${response.status}`);
       }
 
-      showToast('E-mail enviado com sucesso diretamente!', 'success');
-      alert('Seu e-mail contendo a "Ficha + DOCS" foi enviado automaticamente para secvendas.rej@gmail.com (sem a necessidade de realizar o download)!');
+      showToast('E-mail contendo a "Ficha + DOCS" enviado para secvendas.rej@gmail.com!', 'success');
       setEmailModalData(null);
     } catch (err: any) {
       console.error('Erro ao enviar e-mail:', err);
@@ -13574,7 +14872,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                       onChange={(e) => {
                         const val = e.target.value;
                         setAsaasToken(val);
-                        localStorage.setItem('rj_asaas_token', val);
+                        safeStorageSet('rj_asaas_token', val);
                       }}
                       className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-indigo-500/10 focus:border-indigo-500 outline-none transition-all text-sm font-medium font-mono"
                       placeholder="Insira o token de API do Asaas..."
@@ -13588,7 +14886,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                       onChange={(e) => {
                         const val = e.target.value as 'sandbox' | 'production';
                         setAsaasEnv(val);
-                        localStorage.setItem('rj_asaas_env', val);
+                        safeStorageSet('rj_asaas_env', val);
                       }}
                       className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-indigo-500/10 focus:border-indigo-500 outline-none transition-all text-sm font-medium"
                     >
@@ -13626,7 +14924,13 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
   };
 
   const renderUsers = () => (
-    <div className="space-y-6 font-sans">
+    <motion.div
+      key="usuarios"
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.15 }}
+      className="space-y-6 font-sans"
+    >
       <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
         {/* Header */}
         <div className="p-6 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -13787,7 +15091,31 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
-              {allUsers.length === 0 ? (
+              {usersLoadError ? (
+                <tr>
+                  <td colSpan={5} className="py-10 text-center">
+                    <div className="inline-flex flex-col items-center gap-3 p-4 bg-red-50 border border-red-200 rounded-2xl text-red-700 max-w-md">
+                      <AlertCircle className="w-6 h-6 text-red-500" />
+                      <p className="text-xs font-semibold">{usersLoadError}</p>
+                      <button
+                        type="button"
+                        onClick={() => setUsersReloadKey(k => k + 1)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-bold cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Tentar novamente
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ) : isLoadingUsers && allUsers.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-10 text-center text-slate-400">
+                    <Loader2 className="w-6 h-6 animate-spin text-indigo-500 mx-auto mb-2" />
+                    <span>Carregando usuários...</span>
+                  </td>
+                </tr>
+              ) : allUsers.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-8 text-center text-slate-400 italic">
                     Nenhum usuário encontrado no sistema.
@@ -13795,25 +15123,31 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                 </tr>
               ) : (
                 allUsers.map((u) => {
-                  const hasWebhook = Boolean(u.webhookUrl);
+                  const safeWebhookUrl = typeof u.webhookUrl === 'string' ? u.webhookUrl : '';
+                  const hasWebhook = Boolean(safeWebhookUrl);
                   const isWebhookActive = u.webhookActive !== false && hasWebhook;
+                  const safeId = String(u.id || '');
+                  const safeEmail = String(u.email || '');
+                  const safeRole = normalizeUserRole(u.role, safeEmail.toLowerCase() === 'propostasrej@gmail.com');
+                  const safeDisplayName = String(u.corretorName || u.displayName || 'Sem nome');
+                  const safePhotoURL = typeof u.photoURL === 'string' ? u.photoURL : '';
 
                   return (
-                    <tr key={u.id} className="hover:bg-slate-50/60 transition-colors">
+                    <tr key={safeId} className="hover:bg-slate-50/60 transition-colors">
                       <td className="px-4 py-3.5">
                         <div className="flex items-center gap-2.5">
-                          {u.photoURL ? (
-                            <img src={u.photoURL} alt="" className="w-8 h-8 rounded-full border border-slate-200" />
+                          {safePhotoURL ? (
+                            <img src={safePhotoURL} alt="" className="w-8 h-8 rounded-full border border-slate-200" />
                           ) : (
                             <div className="w-8 h-8 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-600 font-bold">
                               <Users className="w-4 h-4" />
                             </div>
                           )}
                           <div>
-                            <span className="font-bold text-slate-800 block">{u.corretorName || u.displayName || 'Sem nome'}</span>
-                            <span className="text-[10px] text-slate-400 font-mono">ID: {u.id.substring(0, 8)}...</span>
-                            {u.role === 'corretor' && (
-                              editingCorretorNameId === u.id ? (
+                            <span className="font-bold text-slate-800 block">{safeDisplayName}</span>
+                            <span className="text-[10px] text-slate-400 font-mono">ID: {safeId.substring(0, 8)}...</span>
+                            {safeRole === 'corretor' && (
+                              editingCorretorNameId === safeId ? (
                                 <div className="flex items-center gap-1 mt-1.5">
                                   <input
                                     type="text"
@@ -13825,7 +15159,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                                   />
                                   <button
                                     type="button"
-                                    onClick={() => updateUserCorretorName(u.id, editingCorretorNameValue)}
+                                    onClick={() => updateUserCorretorName(safeId, editingCorretorNameValue)}
                                     className="px-2 py-0.5 bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-bold rounded-md cursor-pointer"
                                   >
                                     Salvar
@@ -13845,7 +15179,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    setEditingCorretorNameId(u.id);
+                                    setEditingCorretorNameId(safeId);
                                     setEditingCorretorNameValue(u.corretorName || u.displayName || '');
                                   }}
                                   className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-sky-700 hover:text-sky-900 underline cursor-pointer"
@@ -13859,15 +15193,15 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                           </div>
                         </div>
                       </td>
-                      <td className="px-4 py-3.5 text-slate-600 font-medium">{u.email}</td>
+                      <td className="px-4 py-3.5 text-slate-600 font-medium">{safeEmail}</td>
                       <td className="px-4 py-3.5">
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          u.role === 'admin' ? 'bg-indigo-50 text-indigo-700 border border-indigo-100' :
-                          u.role === 'EV' ? 'bg-amber-50 text-amber-700 border border-amber-100' :
-                          u.role === 'corretor' ? 'bg-sky-50 text-sky-700 border border-sky-200' :
+                          safeRole === 'admin' ? 'bg-indigo-50 text-indigo-700 border border-indigo-100' :
+                          safeRole === 'EV' ? 'bg-amber-50 text-amber-700 border border-amber-100' :
+                          safeRole.toLowerCase() === 'corretor' ? 'bg-sky-50 text-sky-700 border border-sky-200' :
                           'bg-slate-100 text-slate-600'
                         }`}>
-                          {u.role?.toUpperCase()}
+                          {safeRole.toUpperCase()}
                         </span>
                       </td>
                       <td className="px-4 py-3.5">
@@ -13890,20 +15224,20 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                             </span>
                           </button>
                           {hasWebhook && (
-                            <span className="text-[10px] text-slate-400 font-mono truncate max-w-[120px]" title={u.webhookUrl}>
-                              {u.webhookUrl.replace(/^https?:\/\//, '')}
+                            <span className="text-[10px] text-slate-400 font-mono truncate max-w-[120px]" title={safeWebhookUrl}>
+                              {safeWebhookUrl.replace(/^https?:\/\//, '')}
                             </span>
                           )}
                         </div>
                       </td>
                       <td className="px-4 py-3.5 text-right">
                         <select 
-                          value={u.role || 'user'} 
-                          disabled={u.email?.toLowerCase() === 'propostasrej@gmail.com'}
-                          title={u.email?.toLowerCase() === 'propostasrej@gmail.com' ? 'Administrador principal do sistema' : 'Alterar perfil de acesso'}
-                          onChange={(e) => updateUserRole(u.id, e.target.value as 'admin' | 'user' | 'EV' | 'corretor')}
+                          value={safeRole} 
+                          disabled={safeEmail.toLowerCase() === 'propostasrej@gmail.com'}
+                          title={safeEmail.toLowerCase() === 'propostasrej@gmail.com' ? 'Administrador principal do sistema' : 'Alterar perfil de acesso'}
+                          onChange={(e) => updateUserRole(safeId, e.target.value as 'admin' | 'user' | 'EV' | 'corretor')}
                           className={`text-xs border border-slate-200 rounded-lg px-2.5 py-1 outline-none focus:ring-2 focus:ring-indigo-500 bg-white font-medium text-slate-700 ${
-                            u.email?.toLowerCase() === 'propostasrej@gmail.com' ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                            safeEmail.toLowerCase() === 'propostasrej@gmail.com' ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
                           }`}
                         >
                           <option value="user">User</option>
@@ -13957,7 +15291,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
           </div>
         </div>
       </div>
-    </div>
+    </motion.div>
   );
 
   const renderUserWebhookModal = () => {
@@ -18006,6 +19340,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
 
     return (
       <motion.div
+        key="asaas"
         initial={{ opacity: 0, y: 15 }}
         animate={{ opacity: 1, y: 0 }}
         className="space-y-6 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 font-sans text-slate-800"
@@ -19442,8 +20777,11 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
   const renderCargosFillableModal = () => {
     if (!showCargosFillableModal) return null;
 
+    const baseVendaModal = getBaseVendaForProposal(result);
     const sumCargosVgv = commissionedParties.reduce((acc, p) => acc + (Number(p.percentage) || 0), 0);
-    const sumCargosPremio = commissionedParties.reduce((acc, p) => acc + (Number((p as any).taxaPremio) || 0), 0);
+    const sumCargosPremio = commissionedParties.reduce((acc, p) => acc + (Number(p.taxaPremio) || 0), 0);
+    const sumCargosVgvValor = commissionedParties.reduce((acc, p) => acc + getPartyComissaoValor(p, baseVendaModal), 0);
+    const sumCargosPremioValor = commissionedParties.reduce((acc, p) => acc + getPartyPremioValor(p, baseVendaModal), 0);
     const sumCargosPercentage = Number((sumCargosVgv + sumCargosPremio).toFixed(10));
     const hasCommissionMismatch = Math.abs(sumCargosPercentage - percentualComissao) > 0.01;
 
@@ -19468,12 +20806,23 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                 </p>
               </div>
             </div>
-            <button
-              onClick={() => setShowCargosFillableModal(false)}
-              className="p-2 hover:bg-slate-50 rounded-xl transition-all"
-            >
-              <X className="w-5 h-5 text-slate-400" />
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSyncWithEmpreendimento}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold transition-all shadow-xs active:scale-[0.98] cursor-pointer"
+                title="Sincronizar com as taxas, prêmios e cargos configurados no empreendimento"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Sincronizar c/ Empreendimento
+              </button>
+              <button
+                onClick={() => setShowCargosFillableModal(false)}
+                className="p-2 hover:bg-slate-50 rounded-xl transition-all"
+              >
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
+            </div>
           </div>
 
           {/* Alert panel in modal */}
@@ -19484,7 +20833,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                 <div>
                   <h5 className="text-xs font-bold text-red-800 uppercase tracking-wider">Divergência de Percentuais</h5>
                   <p className="text-xs text-red-700 mt-1">
-                    A soma do Perc. VGV (<strong>{sumCargosVgv.toFixed(2)}%</strong>) + Taxa Prêmio (<strong>{sumCargosPremio.toFixed(2)}%</strong>) = <strong>{sumCargosPercentage.toFixed(2)}%</strong> diverge da Taxa da Comissão Global contratada (<strong>{percentualComissao.toFixed(2)}%</strong>).
+                    A soma da Comissão (<strong>{sumCargosVgv.toFixed(2)}%</strong>) + Prêmio (<strong>{sumCargosPremio.toFixed(2)}%</strong>) = <strong>{sumCargosPercentage.toFixed(2)}%</strong> diverge da Taxa da Comissão Global contratada (<strong>{percentualComissao.toFixed(2)}%</strong>).
                   </p>
                 </div>
               </div>
@@ -19514,8 +20863,8 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-100">
                     <th className="p-4 text-[10px] font-bold text-slate-400 uppercase">Cargo</th>
-                    <th className="p-4 text-[10px] font-bold text-slate-400 uppercase w-32 text-center">Perc. VGV (%)</th>
-                    <th className="p-4 text-[10px] font-bold text-amber-600 uppercase w-32 text-center">Taxa Prêmio (%)</th>
+                    <th className="p-4 text-[10px] font-bold text-slate-500 uppercase w-44 text-center">Comissão</th>
+                    <th className="p-4 text-[10px] font-bold text-amber-600 uppercase w-44 text-center">Prêmio</th>
                     <th className="p-4 text-[10px] font-bold text-slate-400 uppercase w-32 text-center">Perc. Parcela (%)</th>
                     <th className="p-4 text-[10px] font-bold text-slate-400 uppercase">Nomes (separados por vírgula)</th>
                     <th className="p-4 text-[10px] font-bold text-slate-400 uppercase w-24 text-center">Qtd. Part.</th>
@@ -19527,8 +20876,12 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                   {commissionedParties.map((p, idx) => {
                     const names = p.name ? p.name.split(',').map(n => n.trim()).filter(Boolean) : [];
                     const count = names.length > 0 ? names.length : 1;
-                    const isHidden = !!(p as any).hideAndSum;
+                    const isHidden = !!p.hideAndSum;
                     const isImob = p.role.toLowerCase().trim() === 'imobiliária' || p.role.toLowerCase().trim() === 'imobiliaria';
+                    const comissaoTipo = p.comissaoTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+                    const premioTipo = p.premioTipo === 'VALOR' ? 'VALOR' : 'PERCENTUAL';
+                    const comissaoValorPreview = getPartyComissaoValor(p, baseVendaModal);
+                    const premioValorPreview = getPartyPremioValor(p, baseVendaModal);
                     return (
                       <tr key={idx} className={`transition-colors ${isHidden ? 'bg-amber-50/20 hover:bg-amber-50/40 text-slate-500' : 'hover:bg-slate-50/50'}`}>
                         <td className="p-4">
@@ -19557,37 +20910,110 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                           </div>
                         </td>
                         <td className="p-4">
-                          <input 
-                            type="number"
-                            step="0.01"
-                            value={p.percentage ?? ''}
-                            onChange={(e) => {
-                              const newParties = [...commissionedParties];
-                              newParties[idx].percentage = parseFloat(e.target.value) || 0;
-                              setCommissionedParties(newParties);
-                              const sumRates = newParties.reduce((acc, cp) => acc + (Number(cp.percentage) || 0) + (Number((cp as any).taxaPremio) || 0), 0);
-                              setPercentualComissao(Number(sumRates.toFixed(10)));
-                            }}
-                            className="w-full text-xs font-mono text-center text-indigo-600 bg-slate-50/50 rounded-lg border border-slate-200 py-1.5 focus:border-indigo-300 focus:bg-white outline-none"
-                          />
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center bg-slate-50/50 rounded-lg border border-slate-200 focus-within:border-indigo-400 focus-within:bg-white overflow-hidden">
+                              <div className="flex shrink-0 border-r border-slate-200 bg-slate-100/80 p-0.5 gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchPartyMode(idx, 'comissao', 'PERCENTUAL')}
+                                  className={`px-1.5 py-0.5 text-[10px] font-bold rounded transition-all cursor-pointer ${
+                                    comissaoTipo === 'PERCENTUAL'
+                                      ? 'bg-indigo-600 text-white shadow-xs'
+                                      : 'text-slate-500 hover:text-slate-700'
+                                  }`}
+                                  title="Inserir Comissão em percentual (%)"
+                                >
+                                  %
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchPartyMode(idx, 'comissao', 'VALOR')}
+                                  className={`px-1.5 py-0.5 text-[10px] font-bold rounded transition-all cursor-pointer ${
+                                    comissaoTipo === 'VALOR'
+                                      ? 'bg-indigo-600 text-white shadow-xs'
+                                      : 'text-slate-500 hover:text-slate-700'
+                                  }`}
+                                  title="Inserir Comissão em valor (R$)"
+                                >
+                                  R$
+                                </button>
+                              </div>
+                              <input 
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={
+                                  comissaoTipo === 'VALOR'
+                                    ? (p.comissaoValor === 0 || p.comissaoValor === undefined ? '' : p.comissaoValor)
+                                    : (p.percentage === 0 || p.percentage === undefined ? '' : p.percentage)
+                                }
+                                placeholder={comissaoTipo === 'VALOR' ? '0,00' : '0.00'}
+                                title={comissaoTipo === 'VALOR' ? 'Comissão do cargo em R$' : 'Comissão do cargo sobre o VGV (%)'}
+                                onChange={(e) => handlePartyComissaoChange(idx, e.target.value)}
+                                className="w-full min-w-[68px] text-xs font-mono text-right px-2 py-1.5 text-indigo-600 bg-transparent outline-none"
+                              />
+                            </div>
+                            {baseVendaModal > 0 && (
+                              <span className="text-[9px] font-mono text-slate-400 text-right px-1">
+                                {comissaoTipo === 'VALOR'
+                                  ? `≈ ${(Number(p.percentage) || 0).toFixed(2)}%`
+                                  : comissaoValorPreview.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="p-4">
-                          <input 
-                            type="number"
-                            step="0.01"
-                            value={(p as any).taxaPremio === 0 || (p as any).taxaPremio === undefined ? '' : (p as any).taxaPremio}
-                            placeholder="0,00"
-                            title="Taxa prêmio do cargo sobre o VGV (%)"
-                            onChange={(e) => {
-                              const newParties = [...commissionedParties];
-                              const val = e.target.value === '' ? 0 : parseFloat(e.target.value);
-                              (newParties[idx] as any).taxaPremio = isNaN(val) ? 0 : val;
-                              setCommissionedParties(newParties);
-                              const sumRates = newParties.reduce((acc, cp) => acc + (Number(cp.percentage) || 0) + (Number((cp as any).taxaPremio) || 0), 0);
-                              setPercentualComissao(Number(sumRates.toFixed(10)));
-                            }}
-                            className="w-full text-xs font-mono text-center placeholder:text-slate-300 text-amber-600 bg-slate-50/50 rounded-lg border border-slate-200 py-1.5 focus:border-amber-400 focus:bg-white outline-none"
-                          />
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center bg-slate-50/50 rounded-lg border border-slate-200 focus-within:border-amber-400 focus-within:bg-white overflow-hidden">
+                              <div className="flex shrink-0 border-r border-slate-200 bg-slate-100/80 p-0.5 gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchPartyMode(idx, 'premio', 'PERCENTUAL')}
+                                  className={`px-1.5 py-0.5 text-[10px] font-bold rounded transition-all cursor-pointer ${
+                                    premioTipo === 'PERCENTUAL'
+                                      ? 'bg-amber-600 text-white shadow-xs'
+                                      : 'text-slate-500 hover:text-slate-700'
+                                  }`}
+                                  title="Inserir Prêmio em percentual (%)"
+                                >
+                                  %
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchPartyMode(idx, 'premio', 'VALOR')}
+                                  className={`px-1.5 py-0.5 text-[10px] font-bold rounded transition-all cursor-pointer ${
+                                    premioTipo === 'VALOR'
+                                      ? 'bg-amber-600 text-white shadow-xs'
+                                      : 'text-slate-500 hover:text-slate-700'
+                                  }`}
+                                  title="Inserir Prêmio em valor (R$)"
+                                >
+                                  R$
+                                </button>
+                              </div>
+                              <input 
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={
+                                  premioTipo === 'VALOR'
+                                    ? (p.premioValor === 0 || p.premioValor === undefined ? '' : p.premioValor)
+                                    : (p.taxaPremio === 0 || p.taxaPremio === undefined ? '' : p.taxaPremio)
+                                }
+                                placeholder="0,00"
+                                title={premioTipo === 'VALOR' ? 'Prêmio do cargo em R$' : 'Prêmio do cargo sobre o VGV (%)'}
+                                onChange={(e) => handlePartyPremioChange(idx, e.target.value)}
+                                className="w-full min-w-[68px] text-xs font-mono text-right placeholder:text-slate-300 text-amber-600 bg-transparent outline-none px-2 py-1.5"
+                              />
+                            </div>
+                            {baseVendaModal > 0 && (Number(p.taxaPremio) > 0 || Number(p.premioValor) > 0) && (
+                              <span className="text-[9px] font-mono text-amber-600/80 text-right px-1">
+                                {premioTipo === 'VALOR'
+                                  ? `≈ ${(Number(p.taxaPremio) || 0).toFixed(2)}%`
+                                  : premioValorPreview.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="p-4">
                           <input 
@@ -19707,22 +21133,37 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
                 </tbody>
                 <tfoot>
                   <tr className="bg-slate-50/80 font-bold border-t border-slate-200 text-xs">
-                    <td className="p-4 text-slate-600">Total / Soma das Alíquotas:</td>
+                    <td className="p-4 text-slate-600">Totais (Comissão e Prêmio):</td>
                     <td className="p-4 text-center font-mono text-indigo-700 font-bold">
-                      {sumCargosVgv.toFixed(2)}%
+                      <div>{sumCargosVgv.toFixed(2)}%</div>
+                      {baseVendaModal > 0 && (
+                        <div className="text-[10px] font-medium text-indigo-500 mt-0.5">
+                          {sumCargosVgvValor.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                        </div>
+                      )}
                     </td>
                     <td className="p-4 text-center font-mono text-amber-700 font-bold">
-                      {sumCargosPremio.toFixed(2)}%
+                      <div>{sumCargosPremio.toFixed(2)}%</div>
+                      {baseVendaModal > 0 && (
+                        <div className="text-[10px] font-medium text-amber-600 mt-0.5">
+                          {sumCargosPremioValor.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                        </div>
+                      )}
                     </td>
                     <td colSpan={5} className="p-4 text-slate-500 text-[11px] font-medium">
-                      Taxa da Comissão Global (Perc. VGV + Taxa Prêmio): <strong className="font-mono text-slate-900">{sumCargosPercentage.toFixed(2)}%</strong>
+                      Comissão Global (Comissão + Prêmio): <strong className="font-mono text-slate-900">{sumCargosPercentage.toFixed(2)}%</strong>
+                      {baseVendaModal > 0 && (
+                        <span className="ml-2 font-mono text-slate-700">
+                          ({(sumCargosVgvValor + sumCargosPremioValor).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})
+                        </span>
+                      )}
                     </td>
                   </tr>
                 </tfoot>
               </table>
               <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-center">
                 <button
-                  onClick={() => setCommissionedParties([...commissionedParties, { role: 'Novo Cargo', name: '', percentage: 0, taxaPremio: 0, deduction: 0 }])}
+                  onClick={() => setCommissionedParties([...commissionedParties, { role: 'Novo Cargo', name: '', percentage: 0, comissaoTipo: 'PERCENTUAL', comissaoValor: 0, taxaPremio: 0, premioTipo: 'PERCENTUAL', premioValor: 0, deduction: 0 }])}
                   className="flex items-center gap-2 px-5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-xl text-xs font-bold transition-all shadow-sm active:scale-[0.98]"
                 >
                   <Plus className="w-4 h-4" />
@@ -19735,7 +21176,7 @@ ${diag.secaoIV.liberacaoFluxoIntegral ? `• Liberação de Fluxo Integral ao In
           {/* Footer */}
           <div className="p-6 border-t border-slate-100 flex flex-col sm:flex-row gap-3 justify-between items-center bg-slate-50 shrink-0">
             <div className="text-xs text-slate-500 font-medium">
-              Perc. VGV (<strong className="text-indigo-700">{sumCargosVgv.toFixed(2)}%</strong>) + Taxa Prêmio (<strong className="text-amber-700">{sumCargosPremio.toFixed(2)}%</strong>) = Comissão Global: <span className={`font-bold ${hasCommissionMismatch ? 'text-red-600' : 'text-emerald-600'}`}>{sumCargosPercentage.toFixed(2)}%</span> (Contratado: {percentualComissao.toFixed(2)}%)
+              Comissão (<strong className="text-indigo-700">{sumCargosVgv.toFixed(2)}%</strong>) + Prêmio (<strong className="text-amber-700">{sumCargosPremio.toFixed(2)}%</strong>) = Comissão Global: <span className={`font-bold ${hasCommissionMismatch ? 'text-red-600' : 'text-emerald-600'}`}>{sumCargosPercentage.toFixed(2)}%</span> (Contratado: {percentualComissao.toFixed(2)}%)
             </div>
             <div className="flex items-center gap-3">
               <button
@@ -20659,6 +22100,21 @@ console.log("Proposta importada com ID:", resultado.id);`;
                   </>
                 )}
               </button>
+              {user && isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setView('usuarios')}
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                    effectiveView === 'usuarios'
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-600 hover:text-indigo-600 hover:bg-indigo-50 border border-slate-200'
+                  }`}
+                  title="Gerenciar Acessos e Usuários"
+                >
+                  <Users className="w-4 h-4" />
+                  <span className="hidden sm:inline">Usuários</span>
+                </button>
+              )}
               {user && userRole !== null && !isCorretor && (
                 <button
                   onClick={() => setShowSettingsModal(true)}
@@ -20669,10 +22125,12 @@ console.log("Proposta importada com ID:", resultado.id);`;
                 </button>
               )}
               {user ? (
-                <div className="flex items-center gap-3">
-                  <div className="text-right hidden sm:block">
-                    <p className="text-xs font-semibold text-slate-900">{user.displayName}</p>
-                    <button onClick={logout} className="text-[10px] text-slate-400 hover:text-red-500 transition-colors">Sair</button>
+                <div className="flex items-center gap-2 sm:gap-3">
+                  <div className="text-right">
+                    <p className="text-xs font-semibold text-slate-900 max-w-[120px] sm:max-w-none truncate">
+                      {corretorDisplayLabel || userProfileDisplayName || user.displayName || user.email}
+                    </p>
+                    <button onClick={logout} className="text-[10px] text-slate-400 hover:text-red-500 transition-colors cursor-pointer">Sair</button>
                   </div>
                   {user.photoURL && (
                     <img src={user.photoURL} alt={user.displayName || ''} className="w-8 h-8 rounded-full border border-slate-200" referrerPolicy="no-referrer" />
@@ -20680,8 +22138,9 @@ console.log("Proposta importada com ID:", resultado.id);`;
                 </div>
               ) : (
                 <button 
-                  onClick={signIn}
-                  className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 transition-all shadow-sm"
+                  type="button"
+                  onClick={() => switchAuthMode('email')}
+                  className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 transition-all shadow-sm cursor-pointer"
                 >
                   <Users className="w-4 h-4" />
                   Entrar
@@ -20756,7 +22215,7 @@ console.log("Proposta importada com ID:", resultado.id);`;
                             onClick={() => {
                               const nextVal = !isSoundEnabled;
                               setIsSoundEnabled(nextVal);
-                              localStorage.setItem('rj_sound_notifications', String(nextVal));
+                              safeStorageSet('rj_sound_notifications', String(nextVal));
                               showToast(nextVal ? 'Som de alerta ativado' : 'Som de alerta silenciado', 'info');
                             }}
                             className="p-1 text-slate-400 hover:text-slate-700 rounded-lg transition-colors cursor-pointer"
@@ -20873,8 +22332,8 @@ console.log("Proposta importada com ID:", resultado.id);`;
           </div>
 
           {/* Linha de Navegação: Abas sempre visíveis após carregar o perfil, respeitando restrições obrigatórias do Corretor */}
-          {((user && userRole !== null) || isReadOnly) && (
-          <div className="flex items-center gap-1.5 py-1.5 overflow-x-auto no-scrollbar border-t border-slate-100/90 scroll-smooth">
+          {(user && userRole !== null) && (
+          <div className="flex flex-wrap items-center gap-1.5 py-1.5 border-t border-slate-100/90">
             <button
               onClick={() => setView('dashboard')}
               className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all shrink-0 cursor-pointer ${
@@ -21046,7 +22505,7 @@ console.log("Proposta importada com ID:", resultado.id);`;
                 </div>
                 <h2 className="text-2xl font-bold text-slate-900 mb-1">Acesso ao Sistema</h2>
                 <p className="text-slate-500 text-sm">
-                  Propostas de Rateio Imobiliário R&J
+                  {isReadOnly ? 'Modo visualização: faça login para acessar as propostas.' : 'Propostas de Rateio Imobiliário R&J'}
                 </p>
               </div>
 
@@ -21308,7 +22767,7 @@ console.log("Proposta importada com ID:", resultado.id);`;
             </div>
           </div>
         ) : (
-          <AnimatePresence mode="wait">
+          <AnimatePresence>
           {effectiveView === 'extract' ? (
             isCorretor ? (
               <motion.div
@@ -21352,12 +22811,23 @@ console.log("Proposta importada com ID:", resultado.id);`;
                           <CreditCard className="w-5 h-5 text-indigo-500" />
                           <h3 className="text-sm font-semibold text-slate-900">Proposta Comercial</h3>
                         </div>
-                        {result.id && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-100 text-slate-500 rounded-lg text-xs font-mono">
-                            <Hash className="w-3 h-3" />
-                            {result.id.substring(0, 8).toUpperCase()}
-                          </span>
-                        )}
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenProposalJsonModal(result, true)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-900 text-emerald-300 hover:bg-slate-800 rounded-lg text-xs font-bold transition-colors cursor-pointer"
+                            title="Visualizar, copiar e baixar o JSON da Proposta Comercial"
+                          >
+                            <Code className="w-3.5 h-3.5 text-emerald-400" />
+                            Gerar JSON
+                          </button>
+                          {result.id && (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-100 text-slate-500 rounded-lg text-xs font-mono">
+                              <Hash className="w-3 h-3" />
+                              {result.id.substring(0, 8).toUpperCase()}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <div className="overflow-x-auto">
                         {(() => {
@@ -21704,7 +23174,7 @@ console.log("Proposta importada com ID:", resultado.id);`;
                     ))}
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-5">
                     <button
                       onClick={addAdditionalDoc}
                       className="w-full py-3 px-4 rounded-xl border-2 border-dashed border-slate-200 text-slate-500 hover:border-indigo-300 hover:text-indigo-600 transition-all flex items-center justify-center gap-2 text-sm font-medium"
@@ -21742,6 +23212,16 @@ console.log("Proposta importada com ID:", resultado.id);`;
                     >
                       <ClipboardList className="w-4 h-4" />
                       Nova Proposta Manual
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={printBlankProposalRJ}
+                      className="w-full py-3 px-4 rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:border-blue-300 hover:text-blue-700 transition-all flex items-center justify-center gap-2 text-sm font-medium cursor-pointer"
+                      title="Imprimir formulário de Proposta Comercial em branco para preenchimento manual"
+                    >
+                      <Printer className="w-4 h-4 text-blue-600" />
+                      Imprimir em Branco
                     </button>
                   </div>
                 </section>
@@ -22552,6 +24032,33 @@ console.log("Proposta importada com ID:", resultado.id);`;
                           BAIXAR CSV
                         </button>
 
+                        {/* 5b. Gerar JSON da Proposta Comercial */}
+                        <button 
+                          type="button"
+                          onClick={() => handleOpenProposalJsonModal(result, true)}
+                          className="w-full flex items-center gap-2.5 justify-start text-xs font-bold py-2.5 px-3 bg-slate-900 text-emerald-300 hover:bg-slate-800 border border-slate-800 rounded-xl transition-all shadow-sm cursor-pointer"
+                          title="Visualizar, copiar e baixar o JSON da Proposta Comercial"
+                        >
+                          <Code className="w-4 h-4 text-emerald-400" />
+                          GERAR JSON
+                        </button>
+
+                        {/* 5c. Enviar para Secvendas ReJ */}
+                        <button 
+                          type="button"
+                          onClick={() => handleSendToSecvendasRej(result)}
+                          disabled={isSendingSecvendas}
+                          className="w-full flex items-center gap-2.5 justify-start text-xs font-bold py-2.5 px-3 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white rounded-xl transition-all shadow-md shadow-indigo-100 cursor-pointer disabled:opacity-50"
+                          title="Transmitir proposta comercial e documentos anexos para a API Secvendas ReJ"
+                        >
+                          {isSendingSecvendas ? (
+                            <Loader2 className="w-4 h-4 animate-spin text-white" />
+                          ) : (
+                            <CloudUpload className="w-4 h-4 text-purple-200" />
+                          )}
+                          <span>{isSendingSecvendas ? 'ENVIANDO...' : 'ENVIAR P/ SECVENDAS REJ'}</span>
+                        </button>
+
                         {/* Divider for print */}
                         <div className="my-1.5 border-t border-slate-200/50"></div>
 
@@ -22590,6 +24097,17 @@ console.log("Proposta importada com ID:", resultado.id);`;
                         >
                           <Printer className="w-4 h-4 text-blue-500" />
                           IMPRIMIR PROPOSTA
+                        </button>
+
+                        {/* 6b. Imprimir Proposta em Branco */}
+                        <button 
+                          type="button"
+                          onClick={printBlankProposalRJ}
+                          className="w-full flex items-center gap-2.5 justify-start text-xs font-bold py-2.5 px-3 bg-white text-slate-700 hover:bg-slate-50 border border-slate-200 rounded-xl transition-all shadow-sm cursor-pointer"
+                          title="Imprimir ficha de proposta comercial em branco para preenchimento manual"
+                        >
+                          <Printer className="w-4 h-4 text-slate-500" />
+                          IMPRIMIR PROPOSTA EM BRANCO
                         </button>
 
                         {/* 7. Download Direto do Contrato de Corretagem (PDF) */}
@@ -23056,13 +24574,26 @@ console.log("Proposta importada com ID:", resultado.id);`;
                                 {currentEmp.regras_comissao?.length ? 'Regras de dedução personalizadas aplicadas' : 'Usando regras de dedução padrão'}
                               </span>
                             </div>
-                            <button 
-                              onClick={() => openEmpreendimentoModal(currentEmp)}
-                              className="px-2 py-1 bg-white border border-indigo-200 text-indigo-600 rounded text-[9px] font-bold hover:bg-indigo-50 transition-all flex items-center gap-1"
-                            >
-                              <Settings className="w-3 h-3" />
-                              ATUALIZAR REGRAS
-                            </button>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {!isCorretor && (
+                                <button
+                                  type="button"
+                                  onClick={handleSyncWithEmpreendimento}
+                                  className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[9px] font-bold transition-all flex items-center gap-1 shadow-xs cursor-pointer"
+                                  title="Sincronizar proposta com as taxas, prêmios e cargos do empreendimento"
+                                >
+                                  <RefreshCw className="w-3 h-3" />
+                                  SINCRONIZAR TAXAS E CARGOS
+                                </button>
+                              )}
+                              <button 
+                                onClick={() => openEmpreendimentoModal(currentEmp)}
+                                className="px-2 py-1 bg-white border border-indigo-200 text-indigo-600 rounded text-[9px] font-bold hover:bg-indigo-50 transition-all flex items-center gap-1"
+                              >
+                                <Settings className="w-3 h-3" />
+                                ATUALIZAR REGRAS
+                              </button>
+                            </div>
                           </div>
                         )}
                         {!currentEmp && result.property.empreendimento && (
@@ -23687,7 +25218,7 @@ console.log("Proposta importada com ID:", resultado.id);`;
                                 checked={isSandboxAssinafy}
                                 onChange={(e) => {
                                   setIsSandboxAssinafy(e.target.checked);
-                                  localStorage.setItem('rj_assinafy_sandbox', e.target.checked ? 'true' : 'false');
+                                  safeStorageSet('rj_assinafy_sandbox', e.target.checked ? 'true' : 'false');
                                 }}
                                 className="w-4 h-4 text-indigo-600 border-gray-300 rounded focus:ring-indigo-500 cursor-pointer"
                               />
@@ -24788,9 +26319,27 @@ console.log("Proposta importada com ID:", resultado.id);`;
                   <FileText className="w-8 h-8 text-slate-300" />
                 </div>
                 <h3 className="text-lg font-semibold text-slate-900 mb-2">Aguardando Documentos</h3>
-                <p className="text-sm text-slate-400 max-w-md">
+                <p className="text-sm text-slate-400 max-w-md mb-5">
                   Faça o upload da proposta e documentos para visualizar o relatório técnico aqui.
                 </p>
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={printBlankProposalRJ}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-blue-300 hover:text-blue-700 text-xs font-bold transition-all shadow-sm cursor-pointer"
+                  >
+                    <Printer className="w-4 h-4 text-blue-600" />
+                    Imprimir Proposta em Branco
+                  </button>
+                  <button
+                    type="button"
+                    onClick={startManualProposal}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-700 hover:bg-indigo-100 text-xs font-bold transition-all shadow-sm cursor-pointer"
+                  >
+                    <ClipboardList className="w-4 h-4 text-indigo-600" />
+                    Preencher Manualmente
+                  </button>
+                </div>
               </motion.div>
             )}
           </AnimatePresence>
@@ -24947,6 +26496,15 @@ console.log("Proposta importada com ID:", resultado.id);`;
               )}
               <span>{isFitScreenHeight ? 'Ajustado à Tela' : 'Ajustar à Tela'}</span>
             </button>
+            <button
+              type="button"
+              onClick={printBlankProposalRJ}
+              className="flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-blue-300 hover:text-blue-700 rounded-lg text-sm font-medium transition-colors shadow-sm shrink-0 cursor-pointer"
+              title="Imprimir formulário de Proposta Comercial em branco para preenchimento manual"
+            >
+              <Printer className="w-4 h-4 text-blue-600" />
+              Proposta em Branco
+            </button>
             {!isDashboardReadOnly && (
               <button
                 onClick={startNewExtraction}
@@ -25029,7 +26587,7 @@ console.log("Proposta importada com ID:", resultado.id);`;
                       onClick={() => {
                         const url = `${import.meta.env.VITE_SHARED_APP_URL || window.location.origin}${window.location.pathname}?mode=readonly`;
                         navigator.clipboard.writeText(url);
-                        alert('Link copiado!');
+                        showToast('Link de visualização copiado!', 'success');
                       }}
                       className="p-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors"
                       title="Copiar Link"
@@ -25052,7 +26610,7 @@ console.log("Proposta importada com ID:", resultado.id);`;
                       onClick={() => {
                         const code = `<iframe src="${import.meta.env.VITE_SHARED_APP_URL || window.location.origin}${window.location.pathname}?mode=readonly" width="100%" height="600px" frameborder="0" allow="clipboard-read; clipboard-write"></iframe>`;
                         navigator.clipboard.writeText(code);
-                        alert('Código iFrame copiado!');
+                        showToast('Código iFrame copiado!', 'success');
                       }}
                       className="absolute top-2 right-2 p-2 bg-white border border-slate-200 text-slate-600 rounded-lg hover:bg-slate-50 transition-colors shadow-sm"
                       title="Copiar Código"
@@ -25376,7 +26934,7 @@ console.log("Proposta importada com ID:", resultado.id);`;
                 filteredExtractions.map((ext) => (
                   <tr key={ext.id} className="hover:bg-slate-50/50 transition-colors">
                     <td className="px-3 py-2 text-xs font-mono text-slate-400 whitespace-nowrap">
-                      #{ext.id.substring(0, 6).toUpperCase()}
+                      #{String(ext.id || '').substring(0, 6).toUpperCase()}
                     </td>
                     <td className="px-3 py-2 text-xs text-slate-500 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
@@ -25403,11 +26961,11 @@ console.log("Proposta importada com ID:", resultado.id);`;
                       {ext.sales_team?.corretor2 || '-'}
                     </td>
                     <td className="px-3 py-2 text-xs font-medium text-slate-900 max-w-[150px] truncate" title={
-                      ext.customers && ext.customers.length > 0 
+                      Array.isArray(ext.customers) && ext.customers.length > 0 
                         ? ext.customers.filter(Boolean).map(c => c.nome || '-').join(', ') 
                         : (ext as any).customer?.nome || '-'
                     }>
-                      {ext.customers && ext.customers.length > 0 
+                      {Array.isArray(ext.customers) && ext.customers.length > 0 
                         ? ext.customers.filter(Boolean).map(c => c.nome || '-').join(', ') 
                         : (ext as any).customer?.nome || '-'}
                     </td>
@@ -25680,6 +27238,14 @@ console.log("Proposta importada com ID:", resultado.id);`;
                           <Printer className="w-3.5 h-3.5" />
                         </button>
                         <button
+                          type="button"
+                          onClick={() => handleOpenProposalJsonModal(ext, false)}
+                          title="Gerar JSON da Proposta Comercial"
+                          className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-all cursor-pointer"
+                        >
+                          <Code className="w-3.5 h-3.5" />
+                        </button>
+                        <button
                           onClick={() => {
                             const tempResult = {
                               id: ext.id,
@@ -25794,9 +27360,19 @@ console.log("Proposta importada com ID:", resultado.id);`;
   ) : effectiveView === 'ranking' ? (
     renderRanking()
   ) : effectiveView === 'rateio' ? (
-    renderRateio()
+    <div key="rateio">
+      <input
+        ref={rateioSheetInputRef}
+        type="file"
+        accept=".xlsx,.csv,.tsv"
+        onChange={handleUploadRateioSpreadsheet}
+        className="hidden"
+      />
+      {renderRateio()}
+    </div>
   ) : effectiveView === 'parcelamentos' ? (
     <ParcelamentosView
+      key="parcelamentos"
       savedExtractions={savedExtractions}
       empreendimentos={empreendimentos}
       installmentConfigs={installmentConfigs}
@@ -25890,6 +27466,46 @@ console.log("Proposta importada com ID:", resultado.id);`;
       )}
       {renderWebhookGuideModal()}
       {renderRankingDetailModal()}
+      {renderProposalJsonModal()}
+
+      {empreendimentoToDelete && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
+          <motion.div
+            initial={{ opacity: 0, scale: 0.95 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.95 }}
+            className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md overflow-hidden"
+          >
+            <div className="p-6 text-center">
+              <div className="w-16 h-16 bg-red-50 rounded-full flex items-center justify-center mx-auto mb-4">
+                <Trash2 className="w-8 h-8 text-red-500" />
+              </div>
+              <h3 className="text-lg font-bold text-slate-900 mb-2">Excluir Empreendimento</h3>
+              <p className="text-sm text-slate-500">
+                Tem certeza que deseja excluir o empreendimento <strong className="text-slate-800">{empreendimentoToDelete.nome}</strong>? Esta ação não pode ser desfeita.
+              </p>
+            </div>
+            <div className="p-6 bg-slate-50 border-t border-slate-100 flex gap-3">
+              <button
+                type="button"
+                onClick={() => setEmpreendimentoToDelete(null)}
+                disabled={isDeletingEmpreendimento}
+                className="flex-1 px-4 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-100 rounded-lg transition-colors disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteEmpreendimento}
+                disabled={isDeletingEmpreendimento}
+                className="flex-1 px-4 py-2 text-sm font-semibold bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors shadow-sm disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                {isDeletingEmpreendimento ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Excluir'}
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      )}
 
       {/* Toast Notifications */}
       <div className="fixed bottom-6 right-6 z-[9999] flex flex-col gap-3 pointer-events-none no-print">
