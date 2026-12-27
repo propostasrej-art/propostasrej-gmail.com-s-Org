@@ -1,0 +1,120 @@
+{
+  "id": "1797187274839_Apto_132",
+  "receivedAt": "2026-12-13T18:41:14.839Z",
+  "proposta": {
+    "dataProposta": "2026-12-13",
+    "empreendimento": "Condomínio Residencial Sky Formosa",
+    "unidade": "Apto 132",
+    "torre": "Torre Única",
+    "corretor1": "",
+    "gerente1": "",
+    "corretor2": "",
+    "equipe": "",
+    "temTitular2": false,
+    "titular1": {
+      "nome": "REBECA LUANA TAVARES RODRIGUES VICENTE",
+      "cpf": "559.553.698-56",
+      "rg": "65.514.214-9",
+      "tel": "",
+      "email": "",
+      "nasc": "2004-01-26",
+      "ec": "",
+      "prof": "",
+      "cep": "05371-020",
+      "comp": "110 casa 2",
+      "end": "Rua Padre Alarico Zacarias",
+      "bairro": "Jardim Maria Luiza",
+      "cidade": "São Paulo / SP"
+    },
+    "titular2": null,
+    "parcelas": [
+      {
+        "qtd": 1,
+        "descricao": "Sinal / Ato",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      },
+      {
+        "qtd": 1,
+        "descricao": "Entrada",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      },
+      {
+        "qtd": 1,
+        "descricao": "Mensais",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      },
+      {
+        "qtd": 1,
+        "descricao": "Financiamento Bancário / FGTS",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      }
+    ],
+    "valorTotal": "R$ 0,00",
+    "observacoes": "",
+    "assinaturas": {
+      "prop1": "",
+      "prop2": "",
+      "corretor": ""
+    }
+  },
+  "ficha": {
+    "customers": [
+      {
+        "nome": "REBECA LUANA TAVARES RODRIGUES VICENTE",
+        "cpf": "559.553.698-56",
+        "telefone": "",
+        "email": "",
+        "dataNascimento": "2004-01-26",
+        "rgNumero": "65.514.214-9",
+        "rgOrgao": "",
+        "rgDataExpedicao": "",
+        "estadoCivil": "Solteiro(a)",
+        "profissao": "",
+        "naturalidade": "",
+        "nacionalidade": "Brasileira",
+        "address": {
+          "cep": "05371-020",
+          "logradouro": "Rua Padre Alarico Zacarias",
+          "numero": "",
+          "complemento": "110 casa 2",
+          "bairro": "Jardim Maria Luiza",
+          "cidade": "São Paulo / SP",
+          "estado": ""
+        }
+      }
+    ],
+    "address": {
+      "cep": "05371-020",
+      "logradouro": "Rua Padre Alarico Zacarias",
+      "numero": "",
+      "complemento": "110 casa 2",
+      "bairro": "Jardim Maria Luiza",
+      "cidade": "São Paulo / SP",
+      "estado": ""
+    },
+    "property": {
+      "empreendimento": "Condomínio Residencial Sky Formosa",
+      "unidade": "Apto 132",
+      "torre": "Torre Única",
+      "cidade": "",
+      "estado": "",
+      "endereco": ""
+    },
+    "salesTeam": {
+      "corretor1": "",
+      "corretor2": "",
+      "gerente": "",
+      "diretor": "",
+      "coordenador": ""
+    }
+  },
+  "documentos": []
+}

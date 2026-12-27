@@ -1,0 +1,282 @@
+{
+  "id": "1797187300238_Apto_132",
+  "receivedAt": "2026-12-13T18:41:40.241Z",
+  "proposta": {
+    "dataProposta": "2026-12-13",
+    "empreendimento": "Condomínio Residencial Sky Formosa",
+    "unidade": "Apto 132",
+    "torre": "Torre Única",
+    "corretor1": "",
+    "gerente1": "",
+    "corretor2": "",
+    "equipe": "",
+    "temTitular2": false,
+    "titular1": {
+      "nome": "ELCIO DE PAULA SANTOS",
+      "cpf": "",
+      "rg": "",
+      "tel": "",
+      "email": "",
+      "nasc": "",
+      "ec": "",
+      "prof": "",
+      "cep": "",
+      "comp": "",
+      "end": "Rua",
+      "bairro": "",
+      "cidade": ""
+    },
+    "titular2": null,
+    "parcelas": [
+      {
+        "qtd": 1,
+        "descricao": "Sinal / Ato",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      },
+      {
+        "qtd": 1,
+        "descricao": "Entrada",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      },
+      {
+        "qtd": 1,
+        "descricao": "Mensais",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      },
+      {
+        "qtd": 1,
+        "descricao": "Financiamento Bancário / FGTS",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      }
+    ],
+    "valorTotal": "R$ 0,00",
+    "observacoes": "",
+    "assinaturas": {
+      "prop1": "",
+      "prop2": "",
+      "corretor": ""
+    }
+  },
+  "ficha": {
+    "analiseCredito": {
+      "endProp2": "",
+      "endProp1": "",
+      "fracao1": "",
+      "subsidioFgts": "",
+      "imovelComplemento": "",
+      "imovelUf": "",
+      "imovelCep": "",
+      "imovelBairro": "",
+      "proprietarioImovel": "",
+      "outrosBens": "",
+      "imovelEndereco": "",
+      "fracao2": "",
+      "imovelVagas": "",
+      "imovelMunicipio": "",
+      "usouFgts": ""
+    },
+    "temSegundoProponente": true,
+    "proponente2": {
+      "nacionalidade": "Brasileira",
+      "instagram": "",
+      "telRecado": "",
+      "nome": "LUCAS KEVIN NUNES MACEDO",
+      "regimeBens": "",
+      "confirmacaoOutrasRendas": "",
+      "municipio": "",
+      "rg": "08122964010",
+      "vinculo": "",
+      "salario": "",
+      "cep": "",
+      "cepComercial": "",
+      "emailPrincipal": "",
+      "tempoResidencia": "",
+      "telResidencial": "",
+      "celular": "",
+      "naturalDe": "SÃO PAULO - SP",
+      "profissao": "",
+      "proprietarioEmpresa": "",
+      "cargoAtual": "",
+      "complemento": "",
+      "tipoResidencia": "",
+      "estadoCivil": "",
+      "emailSecundario": "",
+      "sexo": "M",
+      "nascimento": "2004-01-19",
+      "tempoServico": "",
+      "outrasRendas": "",
+      "numFilhos": "",
+      "dataAdmissao": "",
+      "facebook": "",
+      "municipioComercial": "",
+      "telComercial": "",
+      "bairro": "",
+      "escolaridade": "",
+      "origemOutrasRendas": "",
+      "enderecoComercial": "",
+      "cpf": "500.038.828-37",
+      "uf": "",
+      "empresa": "",
+      "nomeMae": "CRISLEY NUNES ROCHA",
+      "ufComercial": "",
+      "endereco": ""
+    },
+    "declaracao": {
+      "local": "",
+      "aceite": false,
+      "assinatura1": "",
+      "data": "",
+      "assinatura2": ""
+    },
+    "status": "rascunho",
+    "proponente1": {
+      "nome": "REBECA LUANA TAVARES RODRIGUES VICENTE",
+      "cpf": "559.553.698-56",
+      "dataAdmissao": "",
+      "numFilhos": "",
+      "escolaridade": "",
+      "telComercial": "",
+      "vinculo": "Titular",
+      "confirmacaoOutrasRendas": "",
+      "salario": "",
+      "proprietarioEmpresa": "",
+      "emailSecundario": "",
+      "tempoServico": "",
+      "outrasRendas": "",
+      "regimeBens": "",
+      "facebook": "",
+      "complemento": "110 casa 2",
+      "rg": "65.514.214-9",
+      "cargoAtual": "",
+      "estadoCivil": "",
+      "celular": "",
+      "endereco": "Rua Padre Alarico Zacarias",
+      "tempoResidencia": "",
+      "enderecoComercial": "",
+      "nacionalidade": "Brasileira",
+      "sexo": "F",
+      "uf": "SP",
+      "emailPrincipal": "",
+      "cepComercial": "",
+      "origemOutrasRendas": "",
+      "telResidencial": "",
+      "telRecado": "",
+      "instagram": "",
+      "municipio": "São Paulo",
+      "nascimento": "2004-01-26",
+      "bairro": "Jardim Maria Luiza",
+      "tipoResidencia": "",
+      "profissao": "",
+      "nomeMae": "VANUCIA MARIA TAVARES RODRIGUES",
+      "ufComercial": "",
+      "empresa": "",
+      "cep": "05371-020",
+      "naturalDe": "CARAPICUIBA - SP",
+      "municipioComercial": ""
+    },
+    "corretorEmail": "secretaria.rej@gmail.com",
+    "updatedAt": {
+      "seconds": 1797185231,
+      "nanoseconds": 446000000
+    },
+    "createdAt": {
+      "seconds": 1797185231,
+      "nanoseconds": 446000000
+    },
+    "documentos": [
+      {
+        "category": "identidade",
+        "id": "doc_1797180458595_0u2x",
+        "docPath": "sky_formosa_fichas/ficha_mxm2u61v_80yoh/documentos/doc_1797180458595_0u2x",
+        "size": 385328,
+        "name": "RG Principal - CNH-e.pdf (1).pdf",
+        "type": "application/pdf"
+      },
+      {
+        "category": "cpf",
+        "docPath": "sky_formosa_fichas/ficha_mxm2u61v_80yoh/documentos/doc_1797180463087_db9z",
+        "size": 406316,
+        "id": "doc_1797180463087_db9z",
+        "name": "RG Cônjuge _ Co-adquirente - RG - Rebeca Luana Tavares Rodrigues Vicente.pdf",
+        "type": "application/pdf"
+      },
+      {
+        "id": "doc_1797180470130_h9xv",
+        "category": "residencia",
+        "size": 123104,
+        "name": "Comprovante de Residëncia - Comprovante de residencia - Rebeca Luana Tavares Rodrigues Vicente.pdf",
+        "type": "application/pdf",
+        "docPath": "sky_formosa_fichas/ficha_mxm2u61v_80yoh/documentos/doc_1797180470130_h9xv"
+      },
+      {
+        "id": "doc_1797180475961_cdtr",
+        "type": "application/pdf",
+        "name": "Certidão de Estado Civil - Certidão.pdf",
+        "docPath": "sky_formosa_fichas/ficha_mxm2u61v_80yoh/documentos/doc_1797180475961_cdtr",
+        "category": "estado_civil",
+        "size": 248144
+      }
+    ],
+    "uid": "nFdo4iUDxpQoYwB4u3KVybLajFz1",
+    "operacao": {
+      "prazoAnos": "",
+      "utilizaraFgts": "",
+      "valorFinanciamento": "",
+      "entrada": "",
+      "valorVenda": "",
+      "valorFgts": "",
+      "amortizacao": ""
+    },
+    "observacoes": ""
+  },
+  "documentos": [
+    {
+      "id": "doc_1797180458595_0u2x",
+      "nome": "RG_Principal_-_CNH-e.pdf__1_.pdf",
+      "tipo": "identidade",
+      "mimeType": "application/pdf",
+      "tamanho": 385328,
+      "arquivo": "1_identidade_RG_Principal_-_CNH-e.pdf__1_.pdf",
+      "remoteArquivo": "1_identidade_RG_Principal_-_CNH-e.pdf__1_.pdf",
+      "downloadUrl": "/api/secvendas/propostas/1797187300238_Apto_132/documentos/1_identidade_RG_Principal_-_CNH-e.pdf__1_.pdf"
+    },
+    {
+      "id": "doc_1797180463087_db9z",
+      "nome": "RG_C_njuge___Co-adquirente_-_RG_-_Rebeca_Luana_Tavares_Rodrigues_Vicente.pdf",
+      "tipo": "cpf",
+      "mimeType": "application/pdf",
+      "tamanho": 406316,
+      "arquivo": "2_cpf_RG_C_njuge___Co-adquirente_-_RG_-_Rebeca_Luana_Tavares_Rodrigues_Vicente.pdf",
+      "remoteArquivo": "2_cpf_RG_C_njuge___Co-adquirente_-_RG_-_Rebeca_Luana_Tavares_Rodrigues_Vicente.pdf",
+      "downloadUrl": "/api/secvendas/propostas/1797187300238_Apto_132/documentos/2_cpf_RG_C_njuge___Co-adquirente_-_RG_-_Rebeca_Luana_Tavares_Rodrigues_Vicente.pdf"
+    },
+    {
+      "id": "doc_1797180470130_h9xv",
+      "nome": "Comprovante_de_Resid_ncia_-_Comprovante_de_residencia_-_Rebeca_Luana_Tavares_Rodrigues_Vicente.pdf",
+      "tipo": "residencia",
+      "mimeType": "application/pdf",
+      "tamanho": 123104,
+      "arquivo": "3_residencia_Comprovante_de_Resid_ncia_-_Comprovante_de_residencia_-_Rebeca_Luana_Tavares_Rod.pdf",
+      "remoteArquivo": "3_residencia_Comprovante_de_Resid_ncia_-_Comprovante_de_residencia_-_Rebeca_Luana_Tavares_Rod.pdf",
+      "downloadUrl": "/api/secvendas/propostas/1797187300238_Apto_132/documentos/3_residencia_Comprovante_de_Resid_ncia_-_Comprovante_de_residencia_-_Rebeca_Luana_Tavares_Rod.pdf"
+    },
+    {
+      "id": "doc_1797180475961_cdtr",
+      "nome": "Certid_o_de_Estado_Civil_-_Certid_o.pdf",
+      "tipo": "estado_civil",
+      "mimeType": "application/pdf",
+      "tamanho": 248144,
+      "arquivo": "4_estado_civil_Certid_o_de_Estado_Civil_-_Certid_o.pdf",
+      "remoteArquivo": "4_estado_civil_Certid_o_de_Estado_Civil_-_Certid_o.pdf",
+      "downloadUrl": "/api/secvendas/propostas/1797187300238_Apto_132/documentos/4_estado_civil_Certid_o_de_Estado_Civil_-_Certid_o.pdf"
+    }
+  ]
+}

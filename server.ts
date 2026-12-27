@@ -1,5 +1,4 @@
-import dotenv from "dotenv";
-dotenv.config({ override: true });
+import "dotenv/config";
 import express from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
@@ -3004,9 +3003,8 @@ async function startServer() {
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
   }
-  const bridgeDb = new Database(path.join(dataDir, "external_bridge.db"));
-  bridgeDb.pragma("journal_mode = WAL");
-  bridgeDb.exec(`
+  const bridgeDbPath = path.join(dataDir, "external_bridge.db");
+  const bridgeSchemaSql = `
     CREATE TABLE IF NOT EXISTS propostas (
       id TEXT PRIMARY KEY,
       payload TEXT NOT NULL,
@@ -3050,7 +3048,37 @@ async function startServer() {
       details TEXT,
       created_at TEXT NOT NULL
     );
-  `);
+    CREATE TABLE IF NOT EXISTS dismissed_proposals (
+      id TEXT PRIMARY KEY,
+      dismissed_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sync_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+  `;
+
+  const initBridgeDb = (): Database.Database => {
+    const openAndInit = () => {
+      const dbInstance = new Database(bridgeDbPath);
+      dbInstance.pragma("journal_mode = WAL");
+      dbInstance.exec(bridgeSchemaSql);
+      return dbInstance;
+    };
+    try {
+      return openAndInit();
+    } catch (dbErr: any) {
+      console.warn("[External DB] Banco SQLite local corrompido ou ilegível; recriando cache limpo:", dbErr?.message || dbErr);
+      for (const suffix of ["", "-wal", "-shm"]) {
+        const candidate = `${bridgeDbPath}${suffix}`;
+        if (fs.existsSync(candidate)) {
+          try { fs.unlinkSync(candidate); } catch {}
+        }
+      }
+      return openAndInit();
+    }
+  };
+  const bridgeDb = initBridgeDb();
 
   const getConfiguredExternalAppToken = (): string => {
     return (
@@ -3196,6 +3224,54 @@ async function startServer() {
     }
   };
 
+  const parseBrlNumber = (val: any): number => {
+    if (typeof val === "number") return Number.isFinite(val) ? val : 0;
+    const str = String(val ?? "").trim();
+    if (!str) return 0;
+    const cleaned = str.replace(/[^\d.,-]/g, "");
+    if (!cleaned) return 0;
+    if (cleaned.includes(",")) {
+      const normalized = cleaned.replace(/\./g, "").replace(",", ".");
+      const n = Number(normalized);
+      return Number.isFinite(n) ? n : 0;
+    }
+    if ((cleaned.match(/\./g) || []).length > 1 || /^\d{1,3}(\.\d{3})+$/.test(cleaned)) {
+      const n = Number(cleaned.replace(/\./g, ""));
+      return Number.isFinite(n) ? n : 0;
+    }
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : 0;
+  };
+
+  const mapRailwayPersonToCustomer = (titular: any, proponente: any) => {
+    const t = titular && typeof titular === "object" ? titular : {};
+    const p = proponente && typeof proponente === "object" ? proponente : {};
+    return {
+      nome: t.nome || p.nome || "",
+      cpf: t.cpf || p.cpf || "",
+      telefone: t.tel || t.telefone || p.celular || p.telResidencial || p.telefone || "",
+      email: t.email || p.emailPrincipal || p.email || "",
+      dataNascimento: t.nasc || t.dataNascimento || p.nascimento || "",
+      rgNumero: t.rg || t.rgNumero || p.rg || "",
+      rgOrgao: t.rgOrgao || p.rgOrgao || "",
+      rgDataExpedicao: t.rgDataExpedicao || p.rgDataExpedicao || "",
+      estadoCivil: t.ec || t.estadoCivil || p.estadoCivil || "Solteiro(a)",
+      profissao: t.prof || t.profissao || p.profissao || p.cargoAtual || "",
+      naturalidade: p.naturalDe || t.naturalidade || "",
+      nacionalidade: p.nacionalidade || t.nacionalidade || "Brasileira",
+      regimeBens: p.regimeBens || t.regimeBens || "",
+      address: {
+        cep: t.cep || p.cep || "",
+        logradouro: t.end || t.logradouro || (typeof p.endereco === "string" ? p.endereco : "") || "",
+        numero: t.numero || "",
+        complemento: t.comp || t.complemento || p.complemento || "",
+        bairro: t.bairro || p.bairro || "",
+        cidade: t.cidade || p.municipio || "",
+        estado: t.estado || p.uf || ""
+      }
+    };
+  };
+
   const normalizeExternalProposal = (rawData: any, detectedOrigem = "PropostasMax", forcedId?: string) => {
     const property = {
       empreendimento: rawData.property?.empreendimento || rawData.empreendimento || rawData.empreendimentoNome || "",
@@ -3208,42 +3284,57 @@ async function startServer() {
 
     let rawCustomers = rawData.customers || (rawData.customer ? [rawData.customer] : []);
     if (!Array.isArray(rawCustomers) || rawCustomers.length === 0) {
-      rawCustomers = [{
-        nome: rawData.nome_comprador || rawData.nomeComprador || rawData.comprador || "Comprador a Definir",
-        cpf: rawData.cpf_comprador || rawData.cpfComprador || rawData.cpf || "",
-        telefone: rawData.telefone || "",
-        email: rawData.email || ""
-      }];
+      const builtCustomers: any[] = [];
+      if (rawData.titular1 || rawData.proponente1) {
+        builtCustomers.push(mapRailwayPersonToCustomer(rawData.titular1, rawData.proponente1));
+      }
+      if (
+        (rawData.temTitular2 || rawData.temSegundoProponente || rawData.titular2?.nome || rawData.proponente2?.nome) &&
+        (rawData.titular2 || rawData.proponente2)
+      ) {
+        const c2 = mapRailwayPersonToCustomer(rawData.titular2, rawData.proponente2);
+        if (c2.nome || c2.cpf) builtCustomers.push(c2);
+      }
+      if (builtCustomers.length > 0) {
+        rawCustomers = builtCustomers;
+      } else {
+        rawCustomers = [{
+          nome: rawData.nome_comprador || rawData.nomeComprador || rawData.comprador || rawData.titular1 || "Comprador a Definir",
+          cpf: rawData.cpf_comprador || rawData.cpfComprador || rawData.cpf || "",
+          telefone: rawData.telefone || "",
+          email: rawData.email || ""
+        }];
+      }
     }
 
     const customers = rawCustomers.map((c: any) => ({
       nome: c.nome || c.name || "",
       cpf: c.cpf || "",
-      telefone: c.telefone || c.phone || "",
+      telefone: c.telefone || c.phone || c.tel || "",
       email: c.email || "",
-      dataNascimento: c.dataNascimento || c.data_nascimento || "",
+      dataNascimento: c.dataNascimento || c.data_nascimento || c.nasc || "",
       rgNumero: c.rgNumero || c.rg_numero || c.rg || "",
       rgOrgao: c.rgOrgao || c.rg_orgao || "",
       rgDataExpedicao: c.rgDataExpedicao || c.rg_data_expedicao || "",
-      estadoCivil: c.estadoCivil || c.estado_civil || "Solteiro(a)",
-      profissao: c.profissao || "",
+      estadoCivil: c.estadoCivil || c.estado_civil || c.ec || "Solteiro(a)",
+      profissao: c.profissao || c.prof || "",
       naturalidade: c.naturalidade || "",
       nacionalidade: c.nacionalidade || "Brasileira",
       address: c.address || rawData.address || {
-        cep: "",
-        logradouro: "",
+        cep: c.cep || "",
+        logradouro: c.end || "",
         numero: "",
-        complemento: "",
-        bairro: "",
-        cidade: "",
-        estado: ""
+        complemento: c.comp || "",
+        bairro: c.bairro || "",
+        cidade: c.cidade || "",
+        estado: c.estado || ""
       }
     }));
 
     const salesTeam = {
       corretor1: rawData.salesTeam?.corretor1 || rawData.sales_team?.corretor1 || rawData.corretor1 || rawData.corretor || "",
       corretor2: rawData.salesTeam?.corretor2 || rawData.sales_team?.corretor2 || rawData.corretor2 || "",
-      gerente: rawData.salesTeam?.gerente || rawData.sales_team?.gerente || rawData.gerente || "",
+      gerente: rawData.salesTeam?.gerente || rawData.sales_team?.gerente || rawData.gerente || rawData.gerente1 || "",
       diretor: rawData.salesTeam?.diretor || rawData.sales_team?.diretor || rawData.diretor || "",
       coordenador: rawData.salesTeam?.coordenador || rawData.sales_team?.coordenador || rawData.coordenador || ""
     };
@@ -3253,21 +3344,31 @@ async function startServer() {
       rawPayments = [];
     }
 
-    const payments = rawPayments.map((p: any) => {
-      const quantidade = Number(p.quantidade) || 1;
-      const valorUnitario = Number(p.valorUnitario ?? p.valor_unitario ?? p.valor ?? 0);
-      const valorTotal = Number(p.valorTotal ?? p.valor_total ?? (quantidade * valorUnitario));
+    const mappedPayments = rawPayments.map((p: any) => {
+      const rawQty = Number(p?.quantidade ?? p?.qtd);
+      const quantidade = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1;
+      const valorUnitario = parseBrlNumber(p?.valorUnitario ?? p?.valor_unitario ?? p?.valor);
+      const hasExplicitTotal = p?.valorTotal !== undefined || p?.valor_total !== undefined || p?.subtotal !== undefined;
+      const valorTotal = hasExplicitTotal
+        ? parseBrlNumber(p?.valorTotal ?? p?.valor_total ?? p?.subtotal)
+        : Number((quantidade * valorUnitario).toFixed(2));
       return {
         quantidade,
-        tipo: p.tipo || "Mensal",
+        tipo: p?.tipo || p?.descricao || "Mensal",
         valorUnitario,
-        vencimento: p.vencimento || new Date().toISOString().split("T")[0],
+        vencimento: p?.vencimento || "",
         valorTotal
       };
     });
 
+    const nonEmptyPayments = mappedPayments.filter((p: any) =>
+      p.valorTotal > 0 || p.valorUnitario > 0 || String(p.vencimento || "").trim() !== ""
+    );
+    const payments = nonEmptyPayments.length > 0 ? nonEmptyPayments : mappedPayments;
+
     const calculatedTotal = payments.reduce((acc: number, p: any) => acc + (p.valorTotal || 0), 0);
-    const valorTotalProposta = Number(rawData.valorTotalProposta ?? rawData.valor_total_proposta ?? rawData.valorVenda ?? calculatedTotal);
+    const parsedTotalProp = parseBrlNumber(rawData.valorTotalProposta ?? rawData.valor_total_proposta ?? rawData.valorTotal ?? rawData.valorVenda);
+    const valorTotalProposta = parsedTotalProp > 0 ? parsedTotalProp : calculatedTotal;
 
     const calculatedEntrada = payments
       .filter((p: any) => {
@@ -3276,7 +3377,8 @@ async function startServer() {
       })
       .reduce((acc: number, p: any) => acc + (p.valorTotal || 0), 0);
 
-    const valorEntrada = Number(rawData.valorEntrada ?? rawData.valor_entrada ?? calculatedEntrada);
+    const parsedEntrada = parseBrlNumber(rawData.valorEntrada ?? rawData.valor_entrada);
+    const valorEntrada = parsedEntrada > 0 ? parsedEntrada : calculatedEntrada;
 
     const documents = Array.isArray(rawData.documents) ? rawData.documents : [
       { type: "Documento de Identidade (RG/CNH)", found: !!customers[0]?.rgNumero, description: "Identificação dos proponentes" },
@@ -3314,7 +3416,7 @@ async function startServer() {
         message: `Importado com sucesso via integração ${detectedOrigem}`
       },
       origem: detectedOrigem,
-      created_at: rawData.created_at || new Date().toISOString(),
+      created_at: rawData.created_at || rawData.recebidoEm || rawData.receivedAt || new Date().toISOString(),
       updated_at: new Date().toISOString()
     };
   };
@@ -3946,6 +4048,89 @@ async function startServer() {
     });
   });
 
+  const recebidosBaseDir = path.resolve(process.cwd(), "recebidos");
+  if (!fs.existsSync(recebidosBaseDir)) {
+    fs.mkdirSync(recebidosBaseDir, { recursive: true });
+  }
+
+  const sanitizeSecvendasId = (raw: string): string => {
+    return String(raw || "")
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 80);
+  };
+
+  const sanitizeSecvendasFilename = (raw: string, fallback = "documento.bin"): string => {
+    const base = path.basename(String(raw || fallback)).replace(/[^a-zA-Z0-9._-]/g, "_");
+    return base && base !== "." && base !== ".." ? base.slice(0, 120) : fallback;
+  };
+
+  const resolveSafeInRecebidos = (...segments: string[]): string | null => {
+    const target = path.resolve(recebidosBaseDir, ...segments);
+    if (!target.startsWith(recebidosBaseDir + path.sep)) {
+      return null;
+    }
+    return target;
+  };
+
+  const clearRecebidosDirectory = (): number => {
+    let removedCount = 0;
+    if (!fs.existsSync(recebidosBaseDir)) {
+      fs.mkdirSync(recebidosBaseDir, { recursive: true });
+      return 0;
+    }
+    const entries = fs.readdirSync(recebidosBaseDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const safeTarget = resolveSafeInRecebidos(entry.name);
+      if (!safeTarget) continue;
+      fs.rmSync(safeTarget, { recursive: true, force: true });
+      removedCount++;
+    }
+    return removedCount;
+  };
+
+  const getSyncMeta = (key: string): string => {
+    try {
+      const row = bridgeDb.prepare("SELECT value FROM sync_meta WHERE key = ?").get(key) as { value: string } | undefined;
+      return row?.value || "";
+    } catch {
+      return "";
+    }
+  };
+
+  const setSyncMeta = (key: string, value: string) => {
+    try {
+      bridgeDb.prepare("INSERT INTO sync_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value);
+    } catch {}
+  };
+
+  const markProposalsDismissed = (ids: string[]) => {
+    const nowIso = new Date().toISOString();
+    try {
+      const stmt = bridgeDb.prepare("INSERT OR REPLACE INTO dismissed_proposals (id, dismissed_at) VALUES (?, ?)");
+      for (const rawId of ids) {
+        const clean = String(rawId || "").trim();
+        if (clean) stmt.run(clean, nowIso);
+      }
+    } catch {}
+  };
+
+  const isProposalDismissed = (id: string): boolean => {
+    try {
+      const row = bridgeDb.prepare("SELECT 1 FROM dismissed_proposals WHERE id = ?").get(id);
+      return Boolean(row);
+    } catch {
+      return false;
+    }
+  };
+
+  const clearDismissedProposals = () => {
+    try {
+      bridgeDb.prepare("DELETE FROM dismissed_proposals").run();
+    } catch {}
+  };
+
   app.get("/api/propostas/recentes", (req, res) => {
     res.json({
       success: true,
@@ -3954,7 +4139,7 @@ async function startServer() {
     });
   });
 
-  app.delete("/api/propostas/recentes/:id", (req, res) => {
+  app.delete("/api/propostas/recentes/:id", verifyFirebaseClientSession, (req, res) => {
     const { id } = req.params;
     const initialLen = recentImportedProposals.length;
     const idx = recentImportedProposals.findIndex(p => p.id === id);
@@ -3964,6 +4149,14 @@ async function startServer() {
     try {
       bridgeDb.prepare("DELETE FROM propostas WHERE id = ? AND synced_from IN ('webhook', 'external_api', 'external_sync')").run(id);
     } catch {}
+    const safeId = sanitizeSecvendasId(id);
+    markProposalsDismissed([id, safeId]);
+    if (safeId) {
+      const dirPath = resolveSafeInRecebidos(safeId);
+      if (dirPath && fs.existsSync(dirPath)) {
+        try { fs.rmSync(dirPath, { recursive: true, force: true }); } catch {}
+      }
+    }
     res.json({
       success: true,
       removed: initialLen !== recentImportedProposals.length,
@@ -3971,12 +4164,24 @@ async function startServer() {
     });
   });
 
-  app.post("/api/propostas/recentes/clear", (req, res) => {
+  app.post("/api/propostas/recentes/clear", verifyFirebaseClientSession, (req, res) => {
+    const idsToDismiss = recentImportedProposals.map(p => String(p.id || "")).filter(Boolean);
     recentImportedProposals.length = 0;
+    recentNotifications.length = 0;
     try {
       bridgeDb.prepare("DELETE FROM propostas WHERE synced_from IN ('webhook', 'external_api', 'external_sync')").run();
     } catch {}
-    res.json({ success: true, message: "Fila de propostas recentes limpa com sucesso!" });
+    markProposalsDismissed(idsToDismiss);
+    setSyncMeta("last_queue_cleared_at", new Date().toISOString());
+    const shouldClearRecebidos = req.body?.clearRecebidos === true;
+    const removedRecebidos = shouldClearRecebidos ? clearRecebidosDirectory() : 0;
+    res.json({
+      success: true,
+      removedRecebidos,
+      message: shouldClearRecebidos
+        ? `Fila limpa e ${removedRecebidos} item(ns) removido(s) da pasta recebidos!`
+        : "Fila de propostas recentes limpa com sucesso!"
+    });
   });
 
   // ==========================================
@@ -4484,27 +4689,38 @@ async function startServer() {
   // Compatível com POST /api/proposta-documentos, GET /api/propostas,
   // GET /api/propostas/:id e proxy seguro /api/secvendas/*
   // ==========================================
-  const recebidosBaseDir = path.resolve(process.cwd(), "recebidos");
-  if (!fs.existsSync(recebidosBaseDir)) {
-    fs.mkdirSync(recebidosBaseDir, { recursive: true });
-  }
 
   const getConfiguredSecvendasUrl = (): string => {
-    return (
+    const raw = (
       process.env.SECVENDAS_API_URL ||
-      process.env.EXTERNAL_APP_API_URL ||
-      ""
-    ).trim().replace(/\/$/, "");
+      process.env.RAILWAY_API_URL ||
+      process.env.RAILWAY_URL ||
+      "https://secretariadevendas-production.up.railway.app"
+    ).trim();
+    return raw.replace(/\/api(?:\/.*)?$/i, "").replace(/\/$/, "");
   };
 
   const getConfiguredSecvendasApiKey = (): string => {
     return (
+      process.env.RAILWAY_API_KEY ||
       process.env.SECVENDAS_API_KEY ||
       process.env.API_KEY ||
-      process.env.EXTERNAL_APP_API_TOKEN ||
       process.env.EXTERNAL_API_TOKEN ||
+      process.env.EXTERNAL_APP_API_TOKEN ||
       "rj_live_8f3c7a2e9b1d4f6a5c8e2b7d1f9a4e6c"
     ).trim();
+  };
+
+  const getAllConfiguredInboundApiKeys = (): string[] => {
+    const candidates = [
+      process.env.RAILWAY_API_KEY,
+      process.env.SECVENDAS_API_KEY,
+      process.env.API_KEY,
+      process.env.EXTERNAL_API_TOKEN,
+      process.env.EXTERNAL_APP_API_TOKEN,
+      "rj_live_8f3c7a2e9b1d4f6a5c8e2b7d1f9a4e6c"
+    ];
+    return Array.from(new Set(candidates.map(k => (k || "").trim()).filter(Boolean)));
   };
 
   const requireSecvendasOrFirebaseAuth = async (
@@ -4512,11 +4728,10 @@ async function startServer() {
     res: express.Response,
     next: express.NextFunction
   ) => {
-    const configuredKey = getConfiguredSecvendasApiKey();
+    const validKeys = getAllConfiguredInboundApiKeys();
     const providedKey = extractExternalTokenFromReq(req);
-    console.log("[Auth Debug] configuredKey:", JSON.stringify(configuredKey), "providedKey:", JSON.stringify(providedKey));
 
-    if (configuredKey && providedKey && timingSafeTokenMatch(providedKey, configuredKey)) {
+    if (providedKey && validKeys.some(k => timingSafeTokenMatch(providedKey, k))) {
       return next();
     }
 
@@ -4524,7 +4739,7 @@ async function startServer() {
     const hasBearer = typeof authHeader === "string" && authHeader.trim().toLowerCase().startsWith("bearer ");
     if (hasBearer) {
       const bearerToken = authHeader.trim().substring(7).trim();
-      if (configuredKey && timingSafeTokenMatch(bearerToken, configuredKey)) {
+      if (validKeys.some(k => timingSafeTokenMatch(bearerToken, k))) {
         return next();
       }
       // Also allow authenticated Firebase client session from this portal
@@ -4533,7 +4748,7 @@ async function startServer() {
       }
     }
 
-    if (!configuredKey) {
+    if (validKeys.length === 0) {
       return res.status(503).json({
         success: false,
         error: "API_KEY / SECVENDAS_API_KEY não configurada no servidor.",
@@ -4546,27 +4761,6 @@ async function startServer() {
       error: "Não autorizado. Envie X-API-Key ou Authorization: Bearer válido.",
       code: "UNAUTHORIZED"
     });
-  };
-
-  const sanitizeSecvendasId = (raw: string): string => {
-    return String(raw || "")
-      .trim()
-      .replace(/[^a-zA-Z0-9_-]/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .slice(0, 80);
-  };
-
-  const sanitizeSecvendasFilename = (raw: string, fallback = "documento.bin"): string => {
-    const base = path.basename(String(raw || fallback)).replace(/[^a-zA-Z0-9._-]/g, "_");
-    return base && base !== "." && base !== ".." ? base.slice(0, 120) : fallback;
-  };
-
-  const resolveSafeInRecebidos = (...segments: string[]): string | null => {
-    const target = path.resolve(recebidosBaseDir, ...segments);
-    if (!target.startsWith(recebidosBaseDir + path.sep)) {
-      return null;
-    }
-    return target;
   };
 
   const inferExtensionFromMime = (mime: string): string => {
@@ -4595,6 +4789,38 @@ async function startServer() {
     };
   };
 
+  const extractSecvendasDocsList = (payload: any, fallbackProp?: any): any[] => {
+    if (Array.isArray(payload?.documentos) && payload.documentos.length > 0) return payload.documentos;
+    if (Array.isArray(fallbackProp?.documentos) && fallbackProp.documentos.length > 0) return fallbackProp.documentos;
+    if (Array.isArray(fallbackProp?.secvendas_documentos) && fallbackProp.secvendas_documentos.length > 0) return fallbackProp.secvendas_documentos;
+    if (Array.isArray(payload?.secvendas_documentos) && payload.secvendas_documentos.length > 0) return payload.secvendas_documentos;
+
+    const savedFiles: any[] = Array.isArray(payload?.savedFiles) ? payload.savedFiles : [];
+    const metaList: any[] = Array.isArray(payload?.documentosMeta) ? payload.documentosMeta : [];
+    if (savedFiles.length > 0 || metaList.length > 0) {
+      const count = Math.max(savedFiles.length, metaList.length);
+      const paired: any[] = [];
+      for (let i = 0; i < count; i++) {
+        const rawFile = savedFiles[i];
+        const arquivo = typeof rawFile === "string"
+          ? rawFile
+          : String(rawFile?.arquivo || rawFile?.filename || rawFile?.name || "");
+        const meta = (metaList[i] && typeof metaList[i] === "object") ? metaList[i] : {};
+        if (!arquivo && !meta?.name && !meta?.nome) continue;
+        paired.push({
+          id: String(meta.id || `doc-${i + 1}`),
+          nome: String(meta.name || meta.nome || arquivo || `documento_${i + 1}`),
+          tipo: String(meta.category || meta.tipo || meta.type || "Documento Anexo"),
+          mimeType: String(meta.type || meta.mimeType || "application/octet-stream"),
+          tamanho: Number(meta.size || meta.tamanho) || 0,
+          arquivo: arquivo || String(meta.name || meta.nome || "")
+        });
+      }
+      return paired;
+    }
+    return [];
+  };
+
   const mergeSecvendasPayload = (body: any, forcedId?: string) => {
     const propostaObj = (body?.proposta && typeof body.proposta === "object") ? body.proposta : (body || {});
     const fichaObj = (body?.ficha && typeof body.ficha === "object") ? body.ficha : {};
@@ -4602,23 +4828,43 @@ async function startServer() {
       ...fichaObj,
       ...propostaObj,
       property: {
+        ...(body?.empreendimento ? { empreendimento: body.empreendimento } : {}),
+        ...(body?.unidade ? { unidade: body.unidade } : {}),
+        ...(body?.torre ? { torre: body.torre } : {}),
         ...(fichaObj.property || {}),
         ...(propostaObj.property || {}),
       },
       salesTeam: {
         ...(fichaObj.salesTeam || fichaObj.sales_team || {}),
         ...(propostaObj.salesTeam || propostaObj.sales_team || {}),
+        ...(propostaObj.corretor1 ? { corretor1: propostaObj.corretor1 } : {}),
+        ...(propostaObj.corretor2 ? { corretor2: propostaObj.corretor2 } : {}),
+        ...(propostaObj.gerente1 ? { gerente: propostaObj.gerente1 } : {}),
       },
       customers: (propostaObj.customers && propostaObj.customers.length > 0)
         ? propostaObj.customers
         : (fichaObj.customers && fichaObj.customers.length > 0
             ? fichaObj.customers
             : (fichaObj.customer ? [fichaObj.customer] : propostaObj.customers)),
+      titular1: propostaObj.titular1 || body?.titular1,
+      titular2: propostaObj.titular2 || body?.titular2,
+      proponente1: fichaObj.proponente1 || body?.proponente1,
+      proponente2: fichaObj.proponente2 || body?.proponente2,
+      temTitular2: Boolean(propostaObj.temTitular2 || fichaObj.temSegundoProponente),
       address: propostaObj.address || fichaObj.address,
-      informacoes_adicionais: propostaObj.informacoes_adicionais || fichaObj.informacoes_adicionais || body?.observacoes,
-      origem: body?.origem || propostaObj.origem || "Secvendas ReJ"
+      valorTotalProposta: propostaObj.valorTotalProposta ?? propostaObj.valorTotal ?? body?.valorTotalProposta ?? body?.valorTotal,
+      created_at: propostaObj.created_at || body?.recebidoEm || body?.receivedAt || body?.created_at,
+      informacoes_adicionais: propostaObj.informacoes_adicionais || propostaObj.observacoes || fichaObj.informacoes_adicionais || fichaObj.observacoes || body?.observacoes,
+      origem: body?.origem || propostaObj.origem || "Secvendas ReJ (Railway)"
     };
-    return normalizeExternalProposal(mergedRaw, String(mergedRaw.origem || "Secvendas ReJ"), forcedId);
+    const normalized = normalizeExternalProposal(mergedRaw, String(mergedRaw.origem || "Secvendas ReJ (Railway)"), forcedId);
+    const docsList = extractSecvendasDocsList(body, propostaObj);
+    if (docsList.length > 0) {
+      normalized.secvendas_documentos = docsList;
+    } else if (Number(body?.qtdDocumentos) > 0) {
+      normalized.documentosCount = Number(body.qtdDocumentos);
+    }
+    return normalized;
   };
 
   app.get("/api/health", (req, res) => {
@@ -4938,7 +5184,7 @@ async function startServer() {
     return res.sendFile(filePath);
   });
 
-  // Outbound Proxy Seguro para API de Integração Secvendas ReJ (/api/secvendas/*)
+  // Outbound Proxy Seguro para API de Integração Secvendas ReJ / Railway (/api/secvendas/*)
   app.get("/api/secvendas/status", (req, res) => {
     const baseUrl = getConfiguredSecvendasUrl();
     const keyConfigured = Boolean(getConfiguredSecvendasApiKey());
@@ -4948,20 +5194,27 @@ async function startServer() {
         localReceivedCount = fs.readdirSync(recebidosBaseDir, { withFileTypes: true }).filter(e => e.isDirectory()).length;
       }
     } catch {}
+    let remoteHost = "";
+    try {
+      if (baseUrl) remoteHost = new URL(baseUrl).host;
+    } catch {}
     res.json({
       success: true,
       urlConfigured: Boolean(baseUrl),
+      remoteHost,
       apiKeyConfigured: keyConfigured,
       localReceivedCount
     });
   });
 
-  const buildSecvendasAuthHeaders = (): Record<string, string> => {
+  const buildSecvendasAuthHeaders = (accept = "application/json"): Record<string, string> => {
     const key = getConfiguredSecvendasApiKey();
     const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      "Accept": "application/json"
+      "Accept": accept
     };
+    if (accept === "application/json") {
+      headers["Content-Type"] = "application/json";
+    }
     if (key) {
       headers["X-API-Key"] = key;
       headers["Authorization"] = `Bearer ${key}`;
@@ -4969,19 +5222,305 @@ async function startServer() {
     return headers;
   };
 
+  const fetchAndCacheRemoteRailwayProposal = async (
+    safeId: string,
+    baseUrl: string,
+    options: { includeDataUrl?: boolean; downloadDocuments?: boolean } = {}
+  ) => {
+    if (!isSafeExternalUrl(baseUrl)) {
+      throw new Error("URL de destino do Railway inválida ou não permitida.");
+    }
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
+    const resp = await fetch(`${baseUrl}/api/propostas/${encodeURIComponent(safeId)}`, {
+      method: "GET",
+      headers: buildSecvendasAuthHeaders(),
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+
+    const text = await resp.text();
+    let parsed: any = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error(`Resposta não-JSON do Railway (HTTP ${resp.status}).`);
+    }
+    if (!resp.ok) {
+      const err: any = new Error(parsed?.error || parsed?.message || `Erro HTTP ${resp.status} ao consultar proposta ${safeId}.`);
+      err.statusCode = resp.status;
+      throw err;
+    }
+
+    const detailPayload = (parsed?.data && typeof parsed.data === "object" && !Array.isArray(parsed.data))
+      ? parsed.data
+      : parsed;
+
+    const normalized = mergeSecvendasPayload(detailPayload, safeId);
+    const rawDocs: any[] = extractSecvendasDocsList(detailPayload, parsed);
+
+    const docsDir = resolveSafeInRecebidos(safeId, "documentos");
+    if (docsDir && (options.downloadDocuments || options.includeDataUrl)) {
+      fs.mkdirSync(docsDir, { recursive: true });
+    }
+
+    const processedDocs: any[] = [];
+    let downloadedCount = 0;
+
+    for (let index = 0; index < rawDocs.length; index++) {
+      const docItem = rawDocs[index];
+      if (!docItem || typeof docItem !== "object") continue;
+
+      const remoteArquivo = String(docItem.arquivo || docItem.filename || docItem.nome || docItem.name || "").trim();
+      const rawName = String(docItem.nome || docItem.name || docItem.filename || remoteArquivo || `documento_${index + 1}`);
+      let safeName = sanitizeSecvendasFilename(rawName, `documento_${index + 1}`);
+      const safeLocalFile = sanitizeSecvendasFilename(remoteArquivo || safeName, `documento_${index + 1}`);
+      const localPath = resolveSafeInRecebidos(safeId, "documentos", safeLocalFile);
+
+      let fileBuffer: Buffer | null = null;
+      let mimeType = String(docItem.mimeType || docItem.contentType || docItem.type || "application/octet-stream");
+
+      if (docItem.dataUrl || docItem.base64) {
+        const parsedFile = parseBase64DataUrl(String(docItem.dataUrl || docItem.base64), mimeType);
+        fileBuffer = parsedFile.buffer;
+        mimeType = parsedFile.mimeType;
+        if (localPath && options.downloadDocuments) {
+          fs.writeFileSync(localPath, fileBuffer);
+          downloadedCount++;
+        }
+      } else if (localPath && fs.existsSync(localPath)) {
+        if (options.includeDataUrl) {
+          fileBuffer = fs.readFileSync(localPath);
+        }
+      } else if ((options.downloadDocuments || options.includeDataUrl) && remoteArquivo) {
+        try {
+          const docUrl = `${baseUrl}/api/propostas/${encodeURIComponent(safeId)}/documentos/${encodeURIComponent(remoteArquivo)}`;
+          const docCtrl = new AbortController();
+          const docTimer = setTimeout(() => docCtrl.abort(), 20000);
+          const docResp = await fetch(docUrl, {
+            method: "GET",
+            headers: buildSecvendasAuthHeaders("*/*"),
+            signal: docCtrl.signal
+          });
+          clearTimeout(docTimer);
+          if (docResp.ok) {
+            const arrBuf = await docResp.arrayBuffer();
+            fileBuffer = Buffer.from(arrBuf);
+            const respType = docResp.headers.get("content-type");
+            if (respType && !respType.includes("application/json")) {
+              mimeType = respType.split(";")[0].trim();
+            }
+            if (localPath) {
+              fs.writeFileSync(localPath, fileBuffer);
+              downloadedCount++;
+            }
+          }
+        } catch (docErr) {
+          console.warn(`[Railway] Falha ao baixar documento "${remoteArquivo}" da proposta ${safeId}:`, docErr);
+        }
+      }
+
+      if (!path.extname(safeName)) {
+        safeName = `${safeName}.${inferExtensionFromMime(mimeType)}`;
+      }
+
+      const meta: any = {
+        id: String(docItem.id || `doc-${index + 1}`),
+        nome: safeName,
+        tipo: String(docItem.tipo || docItem.category || docItem.type || "Documento Anexo"),
+        mimeType,
+        tamanho: Number(docItem.tamanho || docItem.size) || (fileBuffer ? fileBuffer.length : 0),
+        arquivo: safeLocalFile,
+        remoteArquivo: remoteArquivo || safeLocalFile,
+        downloadUrl: `/api/secvendas/propostas/${encodeURIComponent(safeId)}/documentos/${encodeURIComponent(safeLocalFile)}`
+      };
+
+      if (options.includeDataUrl && fileBuffer) {
+        meta.dataUrl = `data:${mimeType};base64,${fileBuffer.toString("base64")}`;
+      }
+      processedDocs.push(meta);
+    }
+
+    if (processedDocs.length > 0) {
+      normalized.secvendas_documentos = processedDocs.map(({ dataUrl, ...rest }) => rest);
+      const mergedChecklist = Array.isArray(normalized.documents) ? [...normalized.documents] : [];
+      processedDocs.forEach(dm => {
+        const exists = mergedChecklist.some(d =>
+          String(d.type || "").toLowerCase().trim() === String(dm.tipo || "").toLowerCase().trim()
+        );
+        if (!exists) {
+          mergedChecklist.push({
+            type: dm.tipo,
+            found: true,
+            description: `${dm.nome} (${Math.max(1, Math.round((dm.tamanho || 1024) / 1024))} KB)`
+          });
+        }
+      });
+      normalized.documents = mergedChecklist;
+    }
+
+    const propostaJsonPath = resolveSafeInRecebidos(safeId, "proposta.json");
+    if (propostaJsonPath) {
+      const propostaDir = resolveSafeInRecebidos(safeId);
+      if (propostaDir) fs.mkdirSync(propostaDir, { recursive: true });
+      const storedRecord = {
+        id: safeId,
+        receivedAt: detailPayload?.recebidoEm || detailPayload?.receivedAt || normalized.created_at || new Date().toISOString(),
+        proposta: detailPayload?.proposta || normalized,
+        ficha: detailPayload?.ficha || {
+          customers: normalized.customers,
+          address: normalized.address,
+          property: normalized.property,
+          salesTeam: normalized.salesTeam
+        },
+        documentos: processedDocs.map(({ dataUrl, ...rest }) => rest)
+      };
+      fs.writeFileSync(propostaJsonPath, JSON.stringify(storedRecord, null, 2), "utf-8");
+    }
+
+    upsertProposalToBridgeDb(normalized, "external_sync");
+    const existingIdx = recentImportedProposals.findIndex(p => p.id === normalized.id);
+    if (existingIdx !== -1) recentImportedProposals[existingIdx] = normalized;
+    else recentImportedProposals.unshift(normalized);
+    if (recentImportedProposals.length > 50) recentImportedProposals.length = 50;
+
+    return {
+      normalized,
+      ficha: detailPayload?.ficha || parsed?.ficha || null,
+      documentos: processedDocs,
+      downloadedCount
+    };
+  };
+
+  let isRailwayAutoSyncRunning = false;
+  const syncFromRailwayInternal = async (options: { onlyNew?: boolean } = {}) => {
+    const baseUrl = getConfiguredSecvendasUrl();
+    if (!baseUrl || !isSafeExternalUrl(baseUrl)) {
+      throw new Error("URL do Railway (SECVENDAS_API_URL / RAILWAY_API_URL) inválida ou não configurada.");
+    }
+    if (options.onlyNew && isRailwayAutoSyncRunning) {
+      return { totalFetched: 0, importedCount: 0, downloadedDocsCount: 0, propostas: [] };
+    }
+    if (options.onlyNew) isRailwayAutoSyncRunning = true;
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 20000);
+      const listResp = await fetch(`${baseUrl}/api/propostas`, {
+        method: "GET",
+        headers: buildSecvendasAuthHeaders(),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+
+      const text = await listResp.text();
+      let parsedList: any = null;
+      try {
+        parsedList = JSON.parse(text);
+      } catch {
+        throw new Error(`Resposta não-JSON de /api/propostas (HTTP ${listResp.status}).`);
+      }
+      if (!listResp.ok) {
+        const err: any = new Error(parsedList?.error || parsedList?.message || `Erro HTTP ${listResp.status} ao consultar Railway.`);
+        err.statusCode = listResp.status;
+        throw err;
+      }
+
+      const rawList = Array.isArray(parsedList)
+        ? parsedList
+        : (parsedList.propostas || parsedList.data || parsedList.items || []);
+
+      if (!options.onlyNew) {
+        clearDismissedProposals();
+        setSyncMeta("last_queue_cleared_at", "");
+      }
+
+      const lastClearedIso = options.onlyNew ? getSyncMeta("last_queue_cleared_at") : "";
+      const lastClearedMs = lastClearedIso ? Date.parse(lastClearedIso) : 0;
+
+      const itemsToSync = (Array.isArray(rawList) ? rawList : []).slice(0, 30);
+      const imported: any[] = [];
+      let totalDownloadedDocs = 0;
+
+      for (const item of itemsToSync) {
+        const rawId = item?.id ? String(item.id) : "";
+        const safeId = sanitizeSecvendasId(rawId);
+        if (!safeId) continue;
+
+        const alreadyKnown = recentImportedProposals.some(p => p.id === safeId);
+        if (options.onlyNew) {
+          if (alreadyKnown) continue;
+          if (isProposalDismissed(rawId) || isProposalDismissed(safeId)) continue;
+          const itemDateStr = item?.recebidoEm || item?.receivedAt || item?.created_at || "";
+          const itemMs = itemDateStr ? Date.parse(itemDateStr) : 0;
+          if (lastClearedMs > 0 && itemMs > 0 && itemMs <= lastClearedMs) {
+            continue;
+          }
+        }
+
+        try {
+          const detailResult = await fetchAndCacheRemoteRailwayProposal(safeId, baseUrl, {
+            downloadDocuments: true,
+            includeDataUrl: false
+          });
+          imported.push(detailResult.normalized);
+          totalDownloadedDocs += detailResult.downloadedCount;
+
+          if (!alreadyKnown) {
+            const prop = detailResult.normalized;
+            const docsCount = Array.isArray(prop.secvendas_documentos) ? prop.secvendas_documentos.length : 0;
+            recentNotifications.unshift({
+              id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              proposalId: safeId,
+              origem: prop.origem || "Railway Secvendas ReJ",
+              title: `Nova Proposta Recebida do Railway`,
+              message: `${prop.property?.empreendimento || "Empreendimento"} - Unid. ${prop.property?.unidade || "S/N"} (${docsCount} doc(s))`,
+              empreendimento: prop.property?.empreendimento || "",
+              unidade: prop.property?.unidade || "",
+              comprador: prop.customers?.[0]?.nome || "A definir",
+              valorTotal: prop.valorTotalProposta || 0,
+              valorEntrada: prop.valorEntrada || 0,
+              created_at: new Date().toISOString(),
+              read: false,
+              proposta: prop
+            });
+            if (recentNotifications.length > 50) recentNotifications.length = 50;
+          }
+        } catch (itemErr: any) {
+          const fallbackNorm = mergeSecvendasPayload(item, safeId);
+          upsertProposalToBridgeDb(fallbackNorm, "external_sync");
+          const existingIdx = recentImportedProposals.findIndex(p => p.id === fallbackNorm.id);
+          if (existingIdx === -1) recentImportedProposals.unshift(fallbackNorm);
+          imported.push(fallbackNorm);
+        }
+      }
+
+      if (imported.length > 0 || !options.onlyNew) {
+        bridgeDb
+          .prepare("INSERT INTO sync_logs (direction, endpoint, records_count, status, details, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+          .run("pull_railway", `${baseUrl}/api/propostas`, imported.length, "success", `Docs baixados: ${totalDownloadedDocs} (${options.onlyNew ? "auto/novas" : "manual"})`, new Date().toISOString());
+      }
+
+      return {
+        totalFetched: Array.isArray(rawList) ? rawList.length : 0,
+        importedCount: imported.length,
+        downloadedDocsCount: totalDownloadedDocs,
+        propostas: imported
+      };
+    } finally {
+      if (options.onlyNew) isRailwayAutoSyncRunning = false;
+    }
+  };
+
   app.get("/api/secvendas/health", verifyFirebaseClientSession, async (req, res) => {
     const baseUrl = getConfiguredSecvendasUrl();
-    if (!baseUrl) {
+    if (!baseUrl || !isSafeExternalUrl(baseUrl)) {
       return res.status(400).json({
         success: false,
-        error: "SECVENDAS_API_URL não configurada nas variáveis de ambiente do servidor."
+        error: "URL do Railway (SECVENDAS_API_URL / RAILWAY_API_URL) inválida ou não configurada."
       });
     }
     try {
-      const parsedUrl = new URL(baseUrl);
-      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-        return res.status(400).json({ success: false, error: "SECVENDAS_API_URL deve usar HTTP ou HTTPS." });
-      }
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 8000);
       const resp = await fetch(`${baseUrl}/api/health`, {
@@ -4997,17 +5536,17 @@ async function startServer() {
     } catch (err: any) {
       return res.status(502).json({
         success: false,
-        error: err.name === "AbortError" ? "Timeout ao consultar /api/health da Secvendas ReJ." : err.message
+        error: err.name === "AbortError" ? "Timeout ao consultar /api/health do Railway." : err.message
       });
     }
   });
 
   app.get("/api/secvendas/propostas", verifyFirebaseClientSession, async (req, res) => {
     const baseUrl = getConfiguredSecvendasUrl();
-    if (!baseUrl) {
+    if (!baseUrl || !isSafeExternalUrl(baseUrl)) {
       return res.status(400).json({
         success: false,
-        error: "SECVENDAS_API_URL não configurada nas variáveis de ambiente do servidor."
+        error: "URL do Railway (SECVENDAS_API_URL / RAILWAY_API_URL) inválida ou não configurada."
       });
     }
     try {
@@ -5029,7 +5568,7 @@ async function startServer() {
       if (!resp.ok) {
         return res.status(resp.status).json({
           success: false,
-          error: parsed?.error || parsed?.message || `Erro HTTP ${resp.status} na API Secvendas ReJ.`
+          error: parsed?.error || parsed?.message || `Erro HTTP ${resp.status} no Railway.`
         });
       }
       const rawList = Array.isArray(parsed)
@@ -5047,7 +5586,24 @@ async function startServer() {
     } catch (err: any) {
       return res.status(502).json({
         success: false,
-        error: err.name === "AbortError" ? "Timeout ao consultar /api/propostas na Secvendas ReJ." : err.message
+        error: err.name === "AbortError" ? "Timeout ao consultar /api/propostas no Railway." : err.message
+      });
+    }
+  });
+
+  app.post("/api/secvendas/sincronizar", verifyFirebaseClientSession, async (req, res) => {
+    try {
+      const onlyNew = req.body?.onlyNew === true;
+      const result = await syncFromRailwayInternal({ onlyNew });
+      return res.json({
+        success: true,
+        ...result
+      });
+    } catch (err: any) {
+      const status = Number(err?.statusCode) || 502;
+      return res.status(status).json({
+        success: false,
+        error: err.name === "AbortError" ? "Timeout ao sincronizar propostas e documentos do Railway." : err.message
       });
     }
   });
@@ -5055,56 +5611,146 @@ async function startServer() {
   app.get("/api/secvendas/propostas/:id", verifyFirebaseClientSession, async (req, res) => {
     const baseUrl = getConfiguredSecvendasUrl();
     const safeId = sanitizeSecvendasId(req.params.id);
-    if (!baseUrl) {
-      return res.status(400).json({ success: false, error: "SECVENDAS_API_URL não configurada no servidor." });
-    }
     if (!safeId) {
       return res.status(400).json({ success: false, error: "ID inválido." });
     }
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 20000);
-      const resp = await fetch(`${baseUrl}/api/propostas/${encodeURIComponent(safeId)}`, {
-        method: "GET",
-        headers: buildSecvendasAuthHeaders(),
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
-      const text = await resp.text();
-      let parsed: any = null;
+    const includeDataUrl = req.query.includeDataUrl !== "0";
+
+    if (baseUrl && isSafeExternalUrl(baseUrl)) {
       try {
-        parsed = JSON.parse(text);
-      } catch {
-        return res.status(502).json({ success: false, error: `Resposta não-JSON da Secvendas ReJ (HTTP ${resp.status}).` });
-      }
-      if (!resp.ok) {
-        return res.status(resp.status).json({
-          success: false,
-          error: parsed?.error || parsed?.message || `Erro HTTP ${resp.status}.`
+        const result = await fetchAndCacheRemoteRailwayProposal(safeId, baseUrl, {
+          downloadDocuments: true,
+          includeDataUrl
         });
+        return res.json({
+          success: true,
+          id: safeId,
+          proposta: result.normalized,
+          ficha: result.ficha,
+          documentos: result.documentos
+        });
+      } catch (remoteErr: any) {
+        // Fallback to local recebidos cache if Railway fails or doesn't have this ID
+        const localJsonPath = resolveSafeInRecebidos(safeId, "proposta.json");
+        if (!localJsonPath || !fs.existsSync(localJsonPath)) {
+          const status = Number(remoteErr?.statusCode) || 502;
+          return res.status(status).json({ success: false, error: remoteErr.message });
+        }
       }
+    }
 
-      const normalized = mergeSecvendasPayload(parsed, safeId);
-      const docs = Array.isArray(parsed.documentos) ? parsed.documentos : [];
-      if (docs.length > 0) {
-        normalized.secvendas_documentos = docs;
-      }
-
-      upsertProposalToBridgeDb(normalized, "external_sync");
-      const existingIdx = recentImportedProposals.findIndex(p => p.id === normalized.id);
-      if (existingIdx !== -1) recentImportedProposals[existingIdx] = normalized;
-      else recentImportedProposals.unshift(normalized);
-      if (recentImportedProposals.length > 50) recentImportedProposals.length = 50;
-
+    const jsonPath = resolveSafeInRecebidos(safeId, "proposta.json");
+    if (jsonPath && fs.existsSync(jsonPath)) {
+      const parsed = JSON.parse(fs.readFileSync(jsonPath, "utf-8"));
+      const rawDocs = Array.isArray(parsed.documentos) ? parsed.documentos : [];
+      const docsWithData = rawDocs.map((dm: any) => {
+        if (!includeDataUrl || !dm?.arquivo) return dm;
+        const filePath = resolveSafeInRecebidos(safeId, "documentos", sanitizeSecvendasFilename(dm.arquivo));
+        if (filePath && fs.existsSync(filePath)) {
+          const buf = fs.readFileSync(filePath);
+          const mime = dm.mimeType || "application/octet-stream";
+          return { ...dm, dataUrl: `data:${mime};base64,${buf.toString("base64")}` };
+        }
+        return dm;
+      });
       return res.json({
         success: true,
         id: safeId,
-        proposta: normalized,
+        proposta: mergeSecvendasPayload(parsed, safeId),
         ficha: parsed.ficha || null,
-        documentos: docs
+        documentos: docsWithData
+      });
+    }
+
+    return res.status(404).json({ success: false, error: "Proposta não encontrada." });
+  });
+
+  app.get("/api/secvendas/propostas/:id/documentos/:filename", requireSecvendasOrFirebaseAuth, async (req, res) => {
+    const safeId = sanitizeSecvendasId(req.params.id);
+    const rawFilename = String(req.params.filename || "");
+    const safeFile = sanitizeSecvendasFilename(rawFilename);
+    if (!safeId || !safeFile) {
+      return res.status(400).json({ success: false, error: "Parâmetros inválidos." });
+    }
+
+    // 1. Check local cache first
+    const localPath = resolveSafeInRecebidos(safeId, "documentos", safeFile);
+    if (localPath && fs.existsSync(localPath)) {
+      res.setHeader("Content-Disposition", `inline; filename="${safeFile}"`);
+      return res.sendFile(localPath);
+    }
+
+    // 2. Fetch directly from Railway /api/propostas/:id/documentos/:arquivo and cache locally
+    const baseUrl = getConfiguredSecvendasUrl();
+    if (!baseUrl || !isSafeExternalUrl(baseUrl)) {
+      return res.status(404).json({ success: false, error: "Documento não encontrado localmente e URL do Railway não configurada." });
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 25000);
+      const resp = await fetch(
+        `${baseUrl}/api/propostas/${encodeURIComponent(safeId)}/documentos/${encodeURIComponent(rawFilename)}`,
+        {
+          method: "GET",
+          headers: buildSecvendasAuthHeaders("*/*"),
+          signal: controller.signal
+        }
+      );
+      clearTimeout(timeoutId);
+
+      if (!resp.ok) {
+        return res.status(resp.status).json({
+          success: false,
+          error: `Erro HTTP ${resp.status} ao baixar documento do Railway.`
+        });
+      }
+
+      const buffer = Buffer.from(await resp.arrayBuffer());
+      const contentType = resp.headers.get("content-type") || "application/octet-stream";
+
+      if (localPath) {
+        const docsDir = resolveSafeInRecebidos(safeId, "documentos");
+        if (docsDir) fs.mkdirSync(docsDir, { recursive: true });
+        fs.writeFileSync(localPath, buffer);
+      }
+
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Content-Disposition", `inline; filename="${safeFile}"`);
+      return res.send(buffer);
+    } catch (err: any) {
+      return res.status(502).json({
+        success: false,
+        error: err.name === "AbortError" ? "Timeout ao baixar documento do Railway." : err.message
+      });
+    }
+  });
+
+  app.post("/api/secvendas/recebidos/clear", requireSecvendasOrFirebaseAuth, (req, res) => {
+    try {
+      const removedEntries = clearRecebidosDirectory();
+      const shouldClearQueue = req.body?.clearQueue === true;
+      if (shouldClearQueue) {
+        const idsToDismiss = recentImportedProposals.map(p => String(p.id || "")).filter(Boolean);
+        recentImportedProposals.length = 0;
+        recentNotifications.length = 0;
+        try {
+          bridgeDb.prepare("DELETE FROM propostas WHERE synced_from IN ('webhook', 'external_api', 'external_sync')").run();
+        } catch {}
+        markProposalsDismissed(idsToDismiss);
+        setSyncMeta("last_queue_cleared_at", new Date().toISOString());
+      }
+      return res.json({
+        success: true,
+        removedEntries,
+        localReceivedCount: 0,
+        message: `Pasta recebidos limpa com sucesso (${removedEntries} pasta(s)/arquivo(s) removido(s)).`
       });
     } catch (err: any) {
-      return res.status(502).json({ success: false, error: err.message });
+      return res.status(500).json({
+        success: false,
+        error: "Erro ao limpar pasta recebidos: " + err.message
+      });
     }
   });
 
@@ -5197,6 +5843,22 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
+    // Auto-poll Railway for new proposals in the background every 15 seconds
+    const runBackgroundRailwayPoll = async () => {
+      try {
+        const baseUrl = getConfiguredSecvendasUrl();
+        const key = getConfiguredSecvendasApiKey();
+        if (!baseUrl || !key || !isSafeExternalUrl(baseUrl)) return;
+        const r = await syncFromRailwayInternal({ onlyNew: true });
+        if (r.importedCount > 0) {
+          console.log(`[Railway Auto-Sync] ${r.importedCount} nova(s) proposta(s) e ${r.downloadedDocsCount} documento(s) recebido(s).`);
+        }
+      } catch (err: any) {
+        console.warn("[Railway Auto-Sync] Falha ao consultar novas propostas:", err?.message || err);
+      }
+    };
+    setTimeout(runBackgroundRailwayPoll, 2500);
+    setInterval(runBackgroundRailwayPoll, 15000);
   });
 }
 

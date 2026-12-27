@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
+import { CurrencyMaskedInput, DateMaskedInput } from './MaskedInputs';
 import {
   Calendar,
   Search,
@@ -3519,18 +3520,16 @@ export const ParcelamentosView: React.FC<ParcelamentosViewProps> = ({
                 <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
                   VGV Referência (Opcional)
                 </label>
-                <input
-                  type="number"
-                  step="any"
-                  value={simValorImovel || ''}
-                  onChange={(e) => {
-                    const vgv = Math.max(0, parseFloat(e.target.value) || 0);
+                <CurrencyMaskedInput
+                  zeroAsEmpty
+                  value={simValorImovel}
+                  onValueChange={(vgv) => {
                     setSimValorImovel(vgv);
                     if (vgv > 0) {
                       setSimValorComissaoAlvo(Number(((vgv * simPercentualComissao) / 100).toFixed(2)));
                     }
                   }}
-                  placeholder="0,00"
+                  placeholder="R$ 0,00"
                   className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-xl focus:border-indigo-500 outline-none"
                 />
               </div>
@@ -3556,12 +3555,11 @@ export const ParcelamentosView: React.FC<ParcelamentosViewProps> = ({
                 <label className="block text-[10px] font-bold uppercase tracking-wider text-amber-700 mb-1">
                   Comissão Total Alvo (R$)
                 </label>
-                <input
-                  type="number"
-                  step="any"
-                  value={simValorComissaoAlvo || ''}
-                  onChange={(e) => setSimValorComissaoAlvo(Math.max(0, parseFloat(e.target.value) || 0))}
-                  placeholder="0,00"
+                <CurrencyMaskedInput
+                  zeroAsEmpty
+                  value={simValorComissaoAlvo}
+                  onValueChange={(val) => setSimValorComissaoAlvo(val)}
+                  placeholder="R$ 0,00"
                   className="w-full px-3 py-2 text-xs font-mono font-bold text-amber-800 bg-amber-50/40 border border-amber-300 rounded-xl focus:border-amber-500 outline-none"
                 />
               </div>
@@ -3609,22 +3607,20 @@ export const ParcelamentosView: React.FC<ParcelamentosViewProps> = ({
                           />
                         </td>
                         <td className="py-2 px-3">
-                          <input
-                            type="number"
-                            step="any"
-                            min={0}
-                            value={p.valorUnitario || ''}
-                            onChange={(e) => updateSimRow(idx, 'valorUnitario', e.target.value)}
-                            placeholder="0,00"
-                            className="w-36 px-2 py-1 font-mono font-semibold text-amber-800 border border-slate-200 rounded-lg focus:border-amber-500 outline-none"
+                          <CurrencyMaskedInput
+                            zeroAsEmpty
+                            value={p.valorUnitario}
+                            onValueChange={(val) => updateSimRow(idx, 'valorUnitario', val)}
+                            placeholder="R$ 0,00"
+                            className="w-40 px-2 py-1 font-mono font-semibold text-amber-800 border border-slate-200 rounded-lg focus:border-amber-500 outline-none"
                           />
                         </td>
                         <td className="py-2 px-3">
-                          <input
-                            type="text"
+                          <DateMaskedInput
+                            valueFormat="br"
                             value={p.vencimento}
-                            onChange={(e) => updateSimRow(idx, 'vencimento', e.target.value)}
-                            placeholder="DD/MM/AAAA"
+                            onChangeValue={(val) => updateSimRow(idx, 'vencimento', val)}
+                            placeholder="dd/mm/aaaa"
                             className="w-28 px-2 py-1 font-mono border border-slate-200 rounded-lg focus:border-indigo-500 outline-none"
                           />
                         </td>

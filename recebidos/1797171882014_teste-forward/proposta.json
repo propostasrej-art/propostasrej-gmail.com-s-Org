@@ -1,12 +1,8 @@
 {
-  "id": "secv-1797124114894-hpzg8",
-  "receivedAt": "2026-12-13T01:08:34.895Z",
+  "id": "1797171882014_teste-forward",
+  "receivedAt": "2026-12-13T14:24:42.017Z",
   "proposta": {
-    "property": {
-      "empreendimento": "TEST",
-      "unidade": "101"
-    },
-    "valorTotalProposta": 100000
+    "unidade": "teste-forward"
   },
   "ficha": {
     "customers": [
@@ -44,8 +40,8 @@
       "estado": ""
     },
     "property": {
-      "empreendimento": "TEST",
-      "unidade": "101",
+      "empreendimento": "",
+      "unidade": "teste-forward",
       "torre": "",
       "cidade": "",
       "estado": "",

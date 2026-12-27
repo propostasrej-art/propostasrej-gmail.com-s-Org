@@ -102,6 +102,7 @@ export interface ExtractionResult {
   commissioned_parties?: any[];
   percentualComissao?: number;
   manual_waterfall?: any;
+  secvendas_documentos?: any[];
 }
 
 export type ExtractionStatus = 'na fila' | 'devolvida com pendencia' | 'contrato enviado' | 'escriturada' | 'cancelada';

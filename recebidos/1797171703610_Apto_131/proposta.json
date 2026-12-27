@@ -1,0 +1,184 @@
+{
+  "id": "1797171703610_Apto_131",
+  "receivedAt": "2026-12-13T14:21:43.617Z",
+  "proposta": {
+    "dataProposta": "2026-12-13",
+    "empreendimento": "Condomínio Residencial Sky Formosa",
+    "unidade": "Apto 131",
+    "torre": "Torre Única",
+    "corretor1": "asdfasd",
+    "gerente1": "",
+    "corretor2": "",
+    "equipe": "",
+    "temTitular2": false,
+    "titular1": {
+      "nome": "ELCIO DE PAULA SANTOS",
+      "cpf": "",
+      "rg": "",
+      "tel": "",
+      "email": "",
+      "nasc": "",
+      "ec": "",
+      "prof": "",
+      "cep": "",
+      "comp": "",
+      "end": "Rua",
+      "bairro": "",
+      "cidade": ""
+    },
+    "titular2": null,
+    "parcelas": [
+      {
+        "qtd": 1,
+        "descricao": "Sinal / Ato",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      },
+      {
+        "qtd": 1,
+        "descricao": "Entrada",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      },
+      {
+        "qtd": 1,
+        "descricao": "Mensais",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      },
+      {
+        "qtd": 1,
+        "descricao": "Financiamento Bancário / FGTS",
+        "valorUnitario": "",
+        "vencimento": "",
+        "subtotal": "R$ 0,00"
+      }
+    ],
+    "valorTotal": "R$ 0,00",
+    "observacoes": "",
+    "assinaturas": {
+      "prop1": "",
+      "prop2": "",
+      "corretor": ""
+    }
+  },
+  "ficha": {
+    "updatedAt": {
+      "seconds": 1797167932,
+      "nanoseconds": 138000000
+    },
+    "operacao": {
+      "entrada": "",
+      "amortizacao": "",
+      "utilizaraFgts": "",
+      "prazoAnos": "",
+      "valorFinanciamento": "",
+      "valorFgts": "",
+      "valorVenda": ""
+    },
+    "analiseCredito": {
+      "endProp2": "",
+      "imovelComplemento": "",
+      "proprietarioImovel": "",
+      "imovelVagas": "",
+      "outrosBens": "",
+      "imovelUf": "",
+      "fracao1": "",
+      "subsidioFgts": "",
+      "imovelCep": "",
+      "imovelMunicipio": "",
+      "endProp1": "",
+      "fracao2": "",
+      "usouFgts": "",
+      "imovelBairro": "",
+      "imovelEndereco": ""
+    },
+    "documentos": [
+      {
+        "id": "doc_1797167860581_hbmx",
+        "size": 692068,
+        "type": "application/pdf",
+        "name": "FICHA.pdf",
+        "category": "identidade",
+        "docPath": "sky_formosa_fichas/ficha_mxkg7x00_de8rt/documentos/doc_1797167860581_hbmx"
+      }
+    ],
+    "declaracao": {
+      "data": "2026-12-12",
+      "aceite": true,
+      "assinatura1": "",
+      "local": "",
+      "assinatura2": ""
+    },
+    "createdAt": {
+      "seconds": 1797099376,
+      "nanoseconds": 414000000
+    },
+    "observacoes": "",
+    "corretorEmail": "secretaria.rej@gmail.com",
+    "proponente1": {
+      "outrasRendas": "",
+      "uf": "",
+      "cargoAtual": "d",
+      "emailPrincipal": "",
+      "nacionalidade": "Brasileira",
+      "telRecado": "",
+      "emailSecundario": "",
+      "dataAdmissao": "",
+      "telComercial": "",
+      "cpf": "",
+      "enderecoComercial": "",
+      "instagram": "",
+      "confirmacaoOutrasRendas": "",
+      "nome": "ELCIO DE PAULA SANTOS",
+      "tempoServico": "",
+      "endereco": "Rua",
+      "bairro": "",
+      "sexo": "",
+      "celular": "",
+      "profissao": "",
+      "proprietarioEmpresa": "",
+      "municipioComercial": "",
+      "ufComercial": "",
+      "telResidencial": "",
+      "salario": "",
+      "estadoCivil": "",
+      "nascimento": "",
+      "naturalDe": "",
+      "municipio": "",
+      "facebook": "",
+      "cepComercial": "",
+      "regimeBens": "",
+      "empresa": "",
+      "tipoResidencia": "",
+      "nomeMae": "",
+      "origemOutrasRendas": "",
+      "escolaridade": "",
+      "rg": "",
+      "vinculo": "Titular",
+      "numFilhos": "",
+      "cep": "",
+      "tempoResidencia": "",
+      "complemento": ""
+    },
+    "proponente2": null,
+    "temSegundoProponente": false,
+    "status": "rascunho",
+    "uid": "nFdo4iUDxpQoYwB4u3KVybLajFz1"
+  },
+  "documentos": [
+    {
+      "id": "doc_1797167860581_hbmx",
+      "nome": "FICHA.pdf",
+      "tipo": "identidade",
+      "mimeType": "application/pdf",
+      "tamanho": 692068,
+      "arquivo": "1_identidade_FICHA.pdf",
+      "remoteArquivo": "1_identidade_FICHA.pdf",
+      "downloadUrl": "/api/secvendas/propostas/1797171703610_Apto_131/documentos/1_identidade_FICHA.pdf"
+    }
+  ]
+}

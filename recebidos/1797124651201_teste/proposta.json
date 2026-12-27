@@ -1,0 +1,59 @@
+{
+  "id": "1797124651201_teste",
+  "receivedAt": "2026-12-13T01:17:31.203Z",
+  "proposta": {
+    "unidade": "teste"
+  },
+  "ficha": {
+    "customers": [
+      {
+        "nome": "Comprador a Definir",
+        "cpf": "",
+        "telefone": "",
+        "email": "",
+        "dataNascimento": "",
+        "rgNumero": "",
+        "rgOrgao": "",
+        "rgDataExpedicao": "",
+        "estadoCivil": "Solteiro(a)",
+        "profissao": "",
+        "naturalidade": "",
+        "nacionalidade": "Brasileira",
+        "address": {
+          "cep": "",
+          "logradouro": "",
+          "numero": "",
+          "complemento": "",
+          "bairro": "",
+          "cidade": "",
+          "estado": ""
+        }
+      }
+    ],
+    "address": {
+      "cep": "",
+      "logradouro": "",
+      "numero": "",
+      "complemento": "",
+      "bairro": "",
+      "cidade": "",
+      "estado": ""
+    },
+    "property": {
+      "empreendimento": "",
+      "unidade": "teste",
+      "torre": "",
+      "cidade": "",
+      "estado": "",
+      "endereco": ""
+    },
+    "salesTeam": {
+      "corretor1": "",
+      "corretor2": "",
+      "gerente": "",
+      "diretor": "",
+      "coordenador": ""
+    }
+  },
+  "documentos": []
+}
